@@ -67,7 +67,7 @@ def _parse_filters(kwargs):
 # a. Production Plan KPIs
 # ---------------------------------------------------------------------------
 
-def get_standard_get_production_plan_kpis(**kwargs):
+def get_standard_production_plan_kpis(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -114,7 +114,7 @@ def get_standard_get_production_plan_kpis(**kwargs):
 # b. Job Card KPIs
 # ---------------------------------------------------------------------------
 
-def get_standard_get_job_card_kpis(**kwargs):
+def get_standard_job_card_kpis(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
 
@@ -155,7 +155,7 @@ def get_standard_get_job_card_kpis(**kwargs):
 # c. Production Plan Summary (table)
 # ---------------------------------------------------------------------------
 
-def get_standard_get_production_plan_summary(**kwargs):
+def get_standard_production_plan_summary(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -186,7 +186,7 @@ def get_standard_get_production_plan_summary(**kwargs):
 # d. Item-wise Planned vs Produced
 # ---------------------------------------------------------------------------
 
-def get_standard_get_item_wise_planned_vs_produced(**kwargs):
+def get_standard_item_wise_planned_vs_produced(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -215,7 +215,7 @@ def get_standard_get_item_wise_planned_vs_produced(**kwargs):
 # e. Material Request Status per Plan
 # ---------------------------------------------------------------------------
 
-def get_standard_get_material_request_status_per_plan(**kwargs):
+def get_standard_material_request_status_per_plan(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -239,7 +239,7 @@ def get_standard_get_material_request_status_per_plan(**kwargs):
 # f. Work Order Status per Plan
 # ---------------------------------------------------------------------------
 
-def get_standard_get_work_order_status_per_plan(**kwargs):
+def get_standard_work_order_status_per_plan(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -263,7 +263,7 @@ def get_standard_get_work_order_status_per_plan(**kwargs):
 # g. Raw Material Requirement vs Stock vs Shortage
 # ---------------------------------------------------------------------------
 
-def get_standard_get_raw_material_requirement(**kwargs):
+def get_standard_raw_material_requirement(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -308,7 +308,7 @@ def get_standard_get_raw_material_requirement(**kwargs):
 # h. Lead Time / Delay Report
 # ---------------------------------------------------------------------------
 
-def get_standard_get_lead_time_delay_report(**kwargs):
+def get_standard_lead_time_delay_report(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -342,7 +342,7 @@ def get_standard_get_lead_time_delay_report(**kwargs):
 # i. Job Card Status Report
 # ---------------------------------------------------------------------------
 
-def get_standard_get_job_card_status_report(**kwargs):
+def get_standard_job_card_status_report(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
 
@@ -371,7 +371,7 @@ def get_standard_get_job_card_status_report(**kwargs):
 # j. Operation-wise Progress
 # ---------------------------------------------------------------------------
 
-def get_standard_get_operation_wise_progress(**kwargs):
+def get_standard_operation_wise_progress(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
 
@@ -399,7 +399,7 @@ def get_standard_get_operation_wise_progress(**kwargs):
 # k. Job Card Time Tracking
 # ---------------------------------------------------------------------------
 
-def get_standard_get_job_card_time_tracking(**kwargs):
+def get_standard_job_card_time_tracking(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
 
@@ -428,7 +428,7 @@ def get_standard_get_job_card_time_tracking(**kwargs):
 # l. Workstation Utilization
 # ---------------------------------------------------------------------------
 
-def get_standard_get_workstation_utilization(**kwargs):
+def get_standard_workstation_utilization(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
 
@@ -452,7 +452,7 @@ def get_standard_get_workstation_utilization(**kwargs):
 # m. Delayed Job Cards
 # ---------------------------------------------------------------------------
 
-def get_standard_get_delayed_job_cards(**kwargs):
+def get_standard_delayed_job_cards(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
     vals["today_d"] = today()
@@ -576,7 +576,7 @@ def get_standard_plan_workorder_jobcard_drilldown(**kwargs):
 # o. Chart — Plan Status Distribution (donut)
 # ---------------------------------------------------------------------------
 
-def get_standard_get_chart_plan_status_distribution(**kwargs):
+def get_standard_chart_plan_status_distribution(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -592,7 +592,7 @@ def get_standard_get_chart_plan_status_distribution(**kwargs):
 # p. Chart — Production Trend (monthly planned vs produced, line)
 # ---------------------------------------------------------------------------
 
-def get_standard_get_chart_production_trend(**kwargs):
+def get_standard_chart_production_trend(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
@@ -612,7 +612,7 @@ def get_standard_get_chart_production_trend(**kwargs):
 # q. Chart — Job Card Status Distribution (donut)
 # ---------------------------------------------------------------------------
 
-def get_standard_get_chart_jobcard_status_distribution(**kwargs):
+def get_standard_chart_jobcard_status_distribution(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
 
@@ -629,7 +629,7 @@ def get_standard_get_chart_jobcard_status_distribution(**kwargs):
 # r. Chart — Workstation Load by status (bar)
 # ---------------------------------------------------------------------------
 
-def get_standard_get_chart_workstation_load(**kwargs):
+def get_standard_chart_workstation_load(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
 
@@ -647,7 +647,7 @@ def get_standard_get_chart_workstation_load(**kwargs):
 # s. Chart — Job Card Throughput (completed per day/week, line)
 # ---------------------------------------------------------------------------
 
-def get_standard_get_chart_jobcard_throughput(**kwargs):
+def get_standard_chart_jobcard_throughput(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _jc_conditions(f)
     granularity = kwargs.get("granularity", "day")
