@@ -483,7 +483,7 @@ def get_standard_get_delayed_job_cards(**kwargs):
 # n. Plan → Work Order → Job Card Drill-down (nested)
 # ---------------------------------------------------------------------------
 
-def get_standard_get_plan_workorder_jobcard_drilldown(**kwargs):
+def get_standard_plan_workorder_jobcard_drilldown(**kwargs):
     f = _parse_filters(kwargs)
     where, vals = _plan_conditions(f)
 
