@@ -57,7 +57,10 @@ override_whitelisted_methods = {
 # page_js = {"page" : "public/js/file.js"}
 
 # include js in doctype views
-# doctype_js = {"doctype" : "public/js/doctype.js"}
+doctype_js = {
+	"Work Order": "public/js/work_order.js",
+	"Operation": "public/js/operation.js",
+}
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
@@ -97,7 +100,8 @@ override_whitelisted_methods = {
 # ------------
 
 # before_install = "esoft_custom_bom.install.before_install"
-# after_install = "esoft_custom_bom.install.after_install"
+# after_migrate hook keeps Custom Fields synchronized
+after_migrate = ["esoft_custom_bom.manufacturing.setup.ensure_custom_fields"]
 
 # Uninstallation
 # ------------
@@ -146,6 +150,8 @@ override_whitelisted_methods = {
 override_doctype_class = {
     "BOM Creator": "esoft_custom_bom.custom_bom.CustomBOM",
     "Job Card": "esoft_custom_bom.overrides.job_card.CustomJobCard",
+    "Work Order": "esoft_custom_bom.overrides.work_order.CustomWorkOrder",
+    "Production Plan": "esoft_custom_bom.overrides.production_plan.CustomProductionPlan",
 }
 
 # Document Events
@@ -163,6 +169,12 @@ doc_events = {
     "BOM": {
         "before_validate": "esoft_custom_bom.hooks_handlers.bom.before_validate",
         "after_insert": "esoft_custom_bom.hooks_handlers.bom.after_insert"
+    },
+    "Operation": {
+        "validate": "esoft_custom_bom.manufacturing.operation_warehouses.validate_operation_doc"
+    },
+    "Manufacturing Settings": {
+        "validate": "esoft_custom_bom.manufacturing.operation_warehouses.validate_manufacturing_settings_doc"
     },
     "Stock Entry": {
         "validate": "esoft_custom_bom.manufacturing.stock_entry.validate_stock_entry_upstream_qty"
