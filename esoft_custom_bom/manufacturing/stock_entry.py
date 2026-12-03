@@ -20,16 +20,22 @@ GUARDED_PURPOSES = (
 def validate_stock_entry_upstream_qty(doc, method=None):
 	"""
 	Hook on Stock Entry validate.
-	When transferring or directly consuming upstream Production Plan sub-assemblies
-	(including `skip_transfer = 1` Work Orders like 0-op `*-SFG`), ensure the requested
-	additional upstream draw does not exceed the quantity actually produced and still
-	unclaimed from the upstream Work Order(s).
+	1. Validate Job Card Material Transfer consistency (`fg_completed_qty` vs item quantities)
+	   and prevent over-transfer / duplicate transfers across split Job Cards.
+	2. Enforce Operation-Wise Work Order qty ceiling when `transfer_material_against == "Job Card"`.
+	3. When transferring or directly consuming upstream Production Plan sub-assemblies
+	   (including `skip_transfer = 1` Work Orders like 0-op `*-SFG`), ensure the requested
+	   additional upstream draw does not exceed the quantity actually produced and still
+	   unclaimed from the upstream Work Order(s).
 	"""
 	if doc.docstatus >= 2:
 		return
 
 	if doc.purpose not in GUARDED_PURPOSES:
 		return
+
+	validate_job_card_material_transfer_stock_entry(doc)
+	validate_operation_warehouse_wo_qty_cap(doc)
 
 	if doc.purpose == "Material Transfer for Manufacture" and cint(doc.is_return):
 		return
@@ -94,3 +100,239 @@ def validate_stock_entry_upstream_qty(doc, method=None):
 				),
 				title=_("Upstream Production Unavailable"),
 			)
+
+
+def _get_other_submitted_jc_mtm_fg(job_card_name: str, exclude_se_name: str | None = None) -> float:
+	cond_exclude = "AND se.name != %(exclude_se)s" if exclude_se_name else ""
+	res = frappe.db.sql(
+		f"""
+		SELECT SUM(CASE WHEN IFNULL(se.is_return, 0) = 0 THEN se.fg_completed_qty ELSE -se.fg_completed_qty END)
+		FROM `tabStock Entry` se
+		WHERE se.docstatus = 1
+		  AND se.job_card = %(jc)s
+		  AND se.purpose = 'Material Transfer for Manufacture'
+		  {cond_exclude}
+		""",
+		{"jc": job_card_name, "exclude_se": exclude_se_name},
+	)
+	return max(0.0, flt(res[0][0])) if res and res[0] else 0.0
+
+
+def validate_job_card_material_transfer_stock_entry(doc) -> None:
+	"""
+	Ensure Job-Card-linked Material Transfer Stock Entries maintain exact alignment
+	between `fg_completed_qty`, item quantities, remaining Work Order / Job Card pending
+	quantities, and net WIP balances already transferred to the Work Order.
+	"""
+	if doc.purpose != "Material Transfer for Manufacture" or cint(doc.is_return):
+		return
+	if not doc.job_card or not doc.work_order:
+		return
+
+	from esoft_custom_bom.overrides.job_card import (
+		get_net_work_order_item_transfers,
+		get_open_job_card_transferred_qty,
+		get_operation_execution_totals,
+		get_operation_required_items_map,
+	)
+
+	jc = frappe.get_doc("Job Card", doc.job_card)
+	if jc.track_semi_finished_goods or jc.is_corrective_job_card:
+		return
+
+	wo = frappe.get_doc("Work Order", doc.work_order)
+	qty_prec = doc.precision("fg_completed_qty") or 2
+	item_prec = doc.precision("qty", "items") or 3
+	fg_completed_qty = flt(doc.fg_completed_qty)
+
+	if fg_completed_qty <= 0:
+		frappe.throw(
+			_("Manufacturing Quantity (For Quantity) must be greater than 0 for Job Card {0}.").format(
+				frappe.bold(jc.name)
+			),
+			title=_("Invalid Transfer Quantity"),
+		)
+
+	allow_excess = cint(frappe.db.get_single_value("Manufacturing Settings", "job_card_excess_transfer"))
+	_c, _l, already_executed_op = get_operation_execution_totals(wo.name, jc.operation_id)
+	other_jc_mtm_fg = _get_other_submitted_jc_mtm_fg(jc.name, exclude_se_name=doc.name)
+	other_draft_tr = get_open_job_card_transferred_qty(
+		wo.name, jc.operation_id, exclude_job_card=jc.name
+	)
+	if jc.docstatus == 0:
+		open_draft_transferred = other_draft_tr + other_jc_mtm_fg
+		pending_jc_qty = max(0.0, flt(jc.for_quantity) - other_jc_mtm_fg)
+	else:
+		open_draft_transferred = other_draft_tr
+		pending_jc_qty = 0.0
+
+	if not allow_excess:
+		if flt(fg_completed_qty, qty_prec) > flt(pending_jc_qty, qty_prec):
+			frappe.throw(
+				_("Cannot transfer {0} units for Job Card {1}; only {2} units are pending.").format(
+					frappe.bold(fg_completed_qty), frappe.bold(jc.name), frappe.bold(pending_jc_qty)
+				),
+				title=_("Excess Transfer"),
+			)
+
+		if cint(wo.get("custom_use_operation_warehouses")):
+			covered_op_qty = already_executed_op + open_draft_transferred + fg_completed_qty
+			if flt(covered_op_qty, qty_prec) > flt(wo.qty, qty_prec):
+				frappe.throw(
+					_(
+						"Cannot transfer {0} units for Work Order {1}; total operation quantity ({2}) "
+						"would exceed Work Order quantity ({3})."
+					).format(
+						frappe.bold(fg_completed_qty),
+						frappe.bold(wo.name),
+						frappe.bold(flt(covered_op_qty, qty_prec)),
+						frappe.bold(wo.qty),
+					),
+					title=_("Work Order Quantity Exceeded"),
+				)
+
+	# Aggregate outgoing Stock UOM quantities on this Stock Entry
+	se_qty_by_item: dict[str, float] = {}
+	for row in doc.get("items") or []:
+		if not row.item_code or not row.s_warehouse:
+			continue
+		qty_in_stock_uom = flt(row.transfer_qty) or (flt(row.qty) * flt(row.conversion_factor or 1))
+		if qty_in_stock_uom <= 0:
+			continue
+		key_item = getattr(row, "original_item", None) or row.item_code
+		se_qty_by_item[key_item] = se_qty_by_item.get(key_item, 0.0) + qty_in_stock_uom
+
+	net_wo_transfers = get_net_work_order_item_transfers(wo.name, exclude_stock_entry=doc.name)
+	op_req_map = get_operation_required_items_map(wo, jc.operation)
+	wo_qty = flt(wo.qty)
+	covered_target_fg = already_executed_op + open_draft_transferred + fg_completed_qty
+
+	for item_code, info in op_req_map.items():
+		se_item_qty = flt(se_qty_by_item.get(item_code, 0.0))
+		prior_transferred = flt(net_wo_transfers.get(item_code, 0.0))
+		new_total_transferred = prior_transferred + se_item_qty
+		total_wo_item_req = flt(info["total_wo_required_qty"])
+		op_item_req = flt(info["op_required_qty"])
+
+		if not allow_excess and se_item_qty > 0 and flt(new_total_transferred, item_prec) > flt(total_wo_item_req, item_prec):
+			remaining_wo_item = max(0.0, flt(total_wo_item_req - prior_transferred, item_prec))
+			frappe.throw(
+				_(
+					"Cannot transfer {0} units of item {1} for Work Order {2}. Only {3} units remain "
+					"untransferred out of required {4} units (already transferred to WIP: {5})."
+				).format(
+					frappe.bold(se_item_qty),
+					frappe.bold(item_code),
+					frappe.bold(wo.name),
+					frappe.bold(remaining_wo_item),
+					frappe.bold(total_wo_item_req),
+					frappe.bold(prior_transferred),
+				),
+				title=_("Duplicate / Excess Material Transfer"),
+			)
+
+		if wo_qty > 0 and op_item_req > 0:
+			required_for_covered = (op_item_req * covered_target_fg) / wo_qty
+			if flt(new_total_transferred, item_prec) < flt(required_for_covered, item_prec):
+				supported_total_fg = (new_total_transferred * wo_qty) / op_item_req
+				supported_batch_fg = max(
+					0.0,
+					flt(supported_total_fg - already_executed_op - open_draft_transferred, qty_prec),
+				)
+				frappe.throw(
+					_(
+						"Manufacturing Quantity ({0}) exceeds the batch quantity ({1}) supported by item {2} "
+						"for Job Card {3} (Total transferred/WIP after entry: {4}, Required for {5} total units: {6}). "
+						"Please align For Quantity and item quantities."
+					).format(
+						frappe.bold(fg_completed_qty),
+						frappe.bold(supported_batch_fg),
+						frappe.bold(item_code),
+						frappe.bold(jc.name),
+						frappe.bold(flt(new_total_transferred, item_prec)),
+						frappe.bold(flt(covered_target_fg, qty_prec)),
+						frappe.bold(flt(required_for_covered, item_prec)),
+					),
+					title=_("Inconsistent Transfer Quantity"),
+				)
+
+
+def validate_operation_warehouse_wo_qty_cap(doc) -> None:
+	"""
+	Prevent Manufacture / Material Consumption Stock Entries from exceeding Work Order `qty`
+	on Operation-Wise Warehouse Job-Card Work Orders even if global overproduction allowance is non-zero.
+	"""
+	if doc.purpose not in ("Manufacture", "Material Consumption for Manufacture"):
+		return
+	if not doc.work_order:
+		return
+
+	wo = frappe.get_cached_doc("Work Order", doc.work_order)
+	if not cint(wo.get("custom_use_operation_warehouses")) or wo.transfer_material_against != "Job Card":
+		return
+	if cint(wo.track_semi_finished_goods):
+		return
+
+	precision = doc.precision("fg_completed_qty") or 2
+	item_prec = doc.precision("qty", "items") or 3
+	if doc.purpose == "Manufacture":
+		res = frappe.db.sql(
+			"""
+			SELECT SUM(fg_completed_qty)
+			FROM `tabStock Entry`
+			WHERE docstatus = 1
+			  AND work_order = %s
+			  AND purpose = 'Manufacture'
+			  AND name != %s
+			""",
+			(wo.name, doc.name or ""),
+		)
+		other_mfg_fg = flt(res[0][0]) if res and res[0] else 0.0
+		if flt(other_mfg_fg + flt(doc.fg_completed_qty), precision) > flt(wo.qty, precision):
+			frappe.throw(
+				_(
+					"Cannot manufacture {0} units for Work Order {1}. Total manufactured/processed quantity ({2}) "
+					"cannot exceed Work Order quantity ({3})."
+				).format(
+					frappe.bold(doc.fg_completed_qty),
+					frappe.bold(wo.name),
+					frappe.bold(flt(other_mfg_fg + flt(doc.fg_completed_qty), precision)),
+					frappe.bold(wo.qty),
+				),
+				title=_("Work Order Quantity Exceeded"),
+			)
+	elif doc.purpose == "Material Consumption for Manufacture":
+		req_by_item = {}
+		consumed_by_item = {}
+		for r in wo.get("required_items") or []:
+			if not r.item_code:
+				continue
+			req_by_item[r.item_code] = req_by_item.get(r.item_code, 0.0) + flt(r.required_qty)
+			consumed_by_item[r.item_code] = max(
+				0.0, flt(r.consumed_qty) - flt(r.get("returned_qty"))
+			)
+
+		se_consumed = {}
+		for row in doc.get("items") or []:
+			if not row.item_code or not row.s_warehouse:
+				continue
+			qty_stock = flt(row.transfer_qty) or (flt(row.qty) * flt(row.conversion_factor or 1))
+			key_item = getattr(row, "original_item", None) or row.item_code
+			se_consumed[key_item] = se_consumed.get(key_item, 0.0) + qty_stock
+
+		for item_code, qty_stock in se_consumed.items():
+			if item_code in req_by_item and flt(
+				consumed_by_item.get(item_code, 0.0) + qty_stock, item_prec
+			) > flt(req_by_item[item_code], item_prec):
+				frappe.throw(
+					_(
+						"Cannot consume {0} units of item {1} for Work Order {2}. "
+						"Total consumed quantity would exceed Work Order requirement ({3})."
+					).format(
+						frappe.bold(qty_stock),
+						frappe.bold(item_code),
+						frappe.bold(wo.name),
+						frappe.bold(req_by_item[item_code]),
+					),
+					title=_("Work Order Consumption Exceeded"),
+				)

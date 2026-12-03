@@ -31,7 +31,8 @@ app_include_py = [
 
 
 override_whitelisted_methods = {
-    "erpnext.manufacturing.doctype.bom_creator.bom_creator.create_boms": "esoft_custom_bom.custom_bom.create_boms"
+    "erpnext.manufacturing.doctype.bom_creator.bom_creator.create_boms": "esoft_custom_bom.custom_bom.create_boms",
+    "erpnext.manufacturing.doctype.job_card.job_card.make_stock_entry": "esoft_custom_bom.overrides.job_card.make_stock_entry",
 }
 
 
@@ -60,6 +61,8 @@ override_whitelisted_methods = {
 doctype_js = {
 	"Work Order": "public/js/work_order.js",
 	"Operation": "public/js/operation.js",
+	"Job Card": "public/js/job_card.js",
+	"Stock Entry": "public/js/stock_entry.js",
 }
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
@@ -152,6 +155,7 @@ override_doctype_class = {
     "Job Card": "esoft_custom_bom.overrides.job_card.CustomJobCard",
     "Work Order": "esoft_custom_bom.overrides.work_order.CustomWorkOrder",
     "Production Plan": "esoft_custom_bom.overrides.production_plan.CustomProductionPlan",
+    "Stock Entry": "esoft_custom_bom.overrides.stock_entry.CustomStockEntry",
 }
 
 # Document Events
