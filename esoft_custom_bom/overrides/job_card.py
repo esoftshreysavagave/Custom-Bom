@@ -8,7 +8,7 @@ from erpnext.manufacturing.doctype.job_card.job_card import (
 )
 from frappe import _
 from frappe.model.mapper import get_mapped_doc
-from frappe.utils import cint, flt
+from frappe.utils import cint, flt, time_diff_in_hours
 
 
 def get_operation_execution_totals(
@@ -328,12 +328,51 @@ class CustomJobCard(JobCard):
 			self.process_loss_qty = 0.0
 
 	@frappe.whitelist()
+	def start_timer(self, **kwargs):
+		"""Allow starting job timer when partial materials or WIP coverage exist."""
+		self.flags._starting_partial_timer = True
+		try:
+			return super().start_timer(**kwargs)
+		finally:
+			self.flags._starting_partial_timer = None
+
+	def _prepare_open_time_logs_for_completion(self, kwargs) -> float:
+		"""
+		Return completed qty already committed on closed or non-target `time_logs` rows
+		(excluding open row(s) that `super().add_time_logs()` will overwrite with `kwargs.qty`),
+		and ensure at most one open row receives `kwargs.qty` when `employees` is empty.
+		"""
+		if self.sub_operations or not kwargs.get("end_time") or not self.get("time_logs"):
+			return flt(self.total_completed_qty)
+
+		employees = self.get("employee") or []
+		emp_names = {e.get("employee") for e in employees if e.get("employee")}
+
+		if not emp_names:
+			open_rows = [r for r in self.time_logs if not r.to_time and r.from_time]
+		else:
+			target_emp = employees[-1].get("employee")
+			open_rows = [r for r in self.time_logs if not r.to_time and r.get("employee") == target_emp]
+
+		# Close any earlier duplicate open rows so core add_time_logs() only writes `kwargs.qty`
+		# onto the single latest active open row (`open_rows[-1]`).
+		for stale_row in open_rows[:-1]:
+			stale_row.to_time = kwargs.end_time
+			stale_row.time_in_mins = (
+				flt(time_diff_in_hours(stale_row.to_time, stale_row.from_time)) * 60
+				if stale_row.from_time
+				else 0.0
+			)
+
+		target_row_ids = {id(open_rows[-1])} if open_rows else set()
+		return flt(sum(flt(r.completed_qty) for r in self.time_logs if id(r) not in target_row_ids))
+
+	@frappe.whitelist()
 	def complete_job_card(self, **kwargs):
 		"""Accept explicit `process_loss_qty` and keep v16.19 / v16.32 completion flows aligned."""
 		kwargs = frappe._dict(kwargs)
 		frappe.has_permission("Job Card", "write", doc=self, throw=True)
 
-		already_completed = flt(self.total_completed_qty)
 		batch_completed = flt(kwargs.get("qty"))
 
 		if "process_loss_qty" in kwargs and kwargs.get("process_loss_qty") is not None:
@@ -345,7 +384,10 @@ class CustomJobCard(JobCard):
 			loss_qty = flt(self.process_loss_qty)
 
 		precision = self.precision("total_completed_qty") or 2
+		original_total_completed = flt(self.total_completed_qty)
+		already_completed = flt(self._prepare_open_time_logs_for_completion(kwargs), precision)
 		planned_executed = flt(already_completed + batch_completed + loss_qty, precision)
+		self.total_completed_qty = already_completed
 		self.flags._partial_batch_completion_qty = planned_executed
 		try:
 			if hasattr(self, "validate_completion_qty_split"):
@@ -365,6 +407,9 @@ class CustomJobCard(JobCard):
 					kwargs.pending_qty = flt(cycle_for_qty - batch_completed - loss_qty, precision)
 
 			return super().complete_job_card(**kwargs)
+		except Exception:
+			self.total_completed_qty = original_total_completed
+			raise
 		finally:
 			self.flags._partial_batch_completion_qty = None
 
@@ -390,10 +435,31 @@ class CustomJobCard(JobCard):
 
 	def validate_transfer_qty(self):
 		"""
-		Allow partial batch completion and subsequent partial Job Cards without duplicate
-		physical transfers when either the current Job Card or the Work Order WIP already holds
-		sufficient transferred materials for the executed operation quantity.
+		Allow starting timers, partial batch completion, and subsequent partial Job Cards without
+		duplicate physical transfers when either the current Job Card or the Work Order WIP already
+		holds sufficient transferred materials for the executed operation quantity.
 		"""
+		if (
+			self.docstatus == 0
+			and self.flags.get("_starting_partial_timer")
+			and not self.finished_good
+			and not self.is_corrective_job_card
+			and self.items
+		):
+			precision = self.precision("total_completed_qty") or 2
+			executed_so_far = flt(flt(self.total_completed_qty) + flt(self.process_loss_qty), precision)
+			if flt(self.transferred_qty, precision) > executed_so_far:
+				return
+			remaining_jc = max(0.0, flt(flt(self.for_quantity) - executed_so_far, precision))
+			if remaining_jc > 0:
+				try:
+					if self._is_operation_transfer_covered_by_work_order(
+						target_executed=flt(executed_so_far + min(1.0, remaining_jc), precision)
+					):
+						return
+				except frappe.ValidationError:
+					pass
+
 		partial_target = self.flags.get("_partial_batch_completion_qty")
 		if (
 			self.docstatus == 0

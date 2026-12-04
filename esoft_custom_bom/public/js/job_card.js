@@ -85,12 +85,55 @@ frappe.ui.form.on("Job Card", {
 	},
 
 	complete_job_card(frm) {
-		const already_completed = flt(frm.doc.total_completed_qty);
+		const has_pending_sub_ops = Boolean(
+			frm.doc.sub_operations && frm.doc.sub_operations.some((d) => d.status === "Pending")
+		);
+		const time_logs = frm.doc.time_logs || [];
+		let open_target_rows = [];
+		if (!frm.doc.sub_operations?.length) {
+			const emp_names = (frm.doc.employee || []).map((e) => e.employee).filter(Boolean);
+			const open_rows = !emp_names.length
+				? time_logs.filter((d) => !d.to_time && d.from_time)
+				: time_logs.filter((d) => !d.to_time && d.employee === emp_names[emp_names.length - 1]);
+			if (open_rows.length) {
+				open_target_rows = [open_rows[open_rows.length - 1]];
+			}
+		}
+
+		// Open target row(s) are updated (overwritten) by server add_time_logs(), not added onto.
+		const open_row_set = new Set(open_target_rows);
+		const open_row_qty = open_target_rows.reduce((acc, d) => Math.max(acc, flt(d.completed_qty)), 0);
+		const closed_completed = time_logs.reduce((acc, d) => {
+			if (open_row_set.has(d)) {
+				return acc;
+			}
+			return acc + flt(d.completed_qty);
+		}, 0);
+		const prec = precision("total_completed_qty", frm.doc);
+		const already_completed = frm.doc.sub_operations?.length
+			? flt(frm.doc.total_completed_qty, prec)
+			: flt(closed_completed, prec);
+
 		const current_loss = flt(frm.doc.process_loss_qty);
 		const remaining_pending = Math.max(
 			0,
-			flt(frm.doc.for_quantity) - already_completed - current_loss
+			flt(flt(frm.doc.for_quantity) - already_completed - current_loss, prec)
 		);
+		const transferred_qty = flt(frm.doc.transferred_qty);
+		let default_batch_qty = remaining_pending;
+		if (open_row_qty > 0) {
+			default_batch_qty = Math.min(remaining_pending, open_row_qty);
+		} else if (
+			!frm.doc.skip_material_transfer &&
+			transferred_qty > already_completed + current_loss &&
+			transferred_qty < flt(frm.doc.for_quantity)
+		) {
+			default_batch_qty = Math.min(
+				remaining_pending,
+				flt(transferred_qty - already_completed - current_loss, prec)
+			);
+		}
+
 		const has_stock_entry = Boolean(frm.doc.__onload && frm.doc.__onload.has_stock_entry);
 
 		let fields = [
@@ -102,13 +145,32 @@ frappe.ui.form.on("Job Card", {
 				read_only: has_stock_entry ? 1 : 0,
 				default: frm.doc.for_quantity,
 			},
+		];
+
+		if (already_completed > 0) {
+			fields.push({
+				fieldtype: "Float",
+				label: __("Already Completed (Earlier Logs)"),
+				fieldname: "already_completed_qty",
+				read_only: 1,
+				default: already_completed,
+			});
+		}
+
+		fields.push(
 			{
 				fieldtype: "Float",
-				label: __("Completed Quantity"),
+				label: already_completed > 0 ? __("Completed Quantity (This Batch)") : __("Completed Quantity"),
 				fieldname: "completed_qty",
 				reqd: 1,
-				default: remaining_pending,
-				description: __("Unfinished remainder stays pending for future batches."),
+				default: default_batch_qty,
+				description:
+					already_completed > 0
+						? __("Enter only additional qty for this batch ({0} already recorded; {1} pending).", [
+								already_completed,
+								remaining_pending,
+						  ])
+						: __("Unfinished remainder stays pending for future batches."),
 			},
 			{
 				fieldtype: "Float",
@@ -118,9 +180,18 @@ frappe.ui.form.on("Job Card", {
 				description: __("Enter only genuine scrap/loss for this batch."),
 			},
 			{
-				fieldtype: "Section Break",
+				fieldtype: "Check",
+				label: __("Submit Job Card Now (Move Batch to Next Process)"),
+				fieldname: "auto_submit",
+				default: has_pending_sub_ops ? 0 : 1,
+				description: __(
+					"Submits this completed batch so Work Order / next operation can proceed, leaving uncompleted balance pending on the Work Order."
+				),
 			},
-		];
+			{
+				fieldtype: "Section Break",
+			}
+		);
 
 		if (frm.doc.sub_operations?.length) {
 			fields.push({
@@ -171,12 +242,23 @@ frappe.ui.form.on("Job Card", {
 				}
 
 				const target_qty = flt(data.for_quantity);
-				if (already_completed + batch_completed + batch_loss > target_qty) {
+				if (flt(already_completed + batch_completed + batch_loss, prec) > flt(target_qty, prec)) {
 					frappe.throw(
-						__(
-							"Completed ({0}) + Process Loss ({1}) cannot exceed Qty to Manufacture ({2}).",
-							[already_completed + batch_completed, batch_loss, target_qty]
-						)
+						already_completed > 0
+							? __(
+									"Earlier Logs ({0}) + This Batch ({1}) + Process Loss ({2}) = {3} cannot exceed Qty to Manufacture ({4}).",
+									[
+										already_completed,
+										batch_completed,
+										batch_loss,
+										flt(already_completed + batch_completed + batch_loss, prec),
+										target_qty,
+									]
+							  )
+							: __(
+									"Completed ({0}) + Process Loss ({1}) cannot exceed Qty to Manufacture ({2}).",
+									[batch_completed, batch_loss, target_qty]
+							  )
 					);
 				}
 
@@ -189,6 +271,7 @@ frappe.ui.form.on("Job Card", {
 						for_quantity: target_qty,
 						end_time: data.end_time,
 						sub_operation: data.sub_operation,
+						auto_submit: data.auto_submit ? 1 : 0,
 					},
 					callback() {
 						frm.reload_doc();

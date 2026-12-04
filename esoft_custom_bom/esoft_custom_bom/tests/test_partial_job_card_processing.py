@@ -674,8 +674,19 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		self.assertRaises(frappe.ValidationError, jc.validate_transfer_qty)
 		jc.flags._partial_batch_completion_qty = None
 
-		# Verify v16.32.3 cycle-split conversion when prior completed=2, target=10, current=3, loss=1 -> cycle=8, pending=4
-		jc.total_completed_qty = 2.0
+		# Verify v16.32.3 cycle-split conversion with closed Cycle-1 row (2.0) + open Cycle-2 row in memory:
+		# prior=2, target=10, current=3, loss=1 -> cycle=8, pending=4
+		jc.time_logs[0].to_time = add_to_date(start_dt, minutes=10, as_string=True)
+		jc.time_logs[0].time_in_mins = 10
+		jc.time_logs[0].completed_qty = 2.0
+		jc.append(
+			"time_logs",
+			{
+				"from_time": add_to_date(start_dt, minutes=12, as_string=True),
+				"completed_qty": 0.0,
+				"employee": emp,
+			},
+		)
 		captured = {}
 		def _fake_super_complete(doc_self, **kw):
 			captured.update(kw)
@@ -706,3 +717,163 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		jc.reload()
 		self.assertEqual(flt(jc.total_completed_qty), 3.0)
 		self.assertEqual(flt(jc.process_loss_qty), 1.0)
+
+	def test_08_client_partial_8_then_2_with_start_timer_and_open_timelog(self):
+		"""
+		Exact regression for MFG-WO-2026-00653 / PO-JOB00118 (OP-006-Anodising, qty=10, transfer=8):
+		- Before transfer (0/10): start_timer under v16.32.3 validate_transfer_qty must fail.
+		- After transferring 8/10: start_timer succeeds even when transferred_qty (8) < for_quantity (10).
+		- Even if an open time_logs row already holds completed_qty=8 (or 2 open rows exist without employee),
+		  complete_job_card(qty=8, for_quantity=10, auto_submit=1) completes 8 (not 16), leaves 2 pending,
+		  and sets process_loss_qty=0.
+		- Batch 2 (2 pcs) completes to 10/10 and feeds OP-008-Glossing; full 10/10 workflow via start_timer
+		  + auto_submit also passes cleanly.
+		"""
+		from erpnext.manufacturing.doctype.job_card.job_card import JobCard
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-08", stic_ratio=1.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 25.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 25.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo_bu, wo_an, wo_gl = wos[chain.parts.bu], wos[chain.parts.an], wos[chain.parts.gl]
+
+		emp = frappe.db.get_value("Employee", {"status": "Active", "company": NCI_COMPANY}, "name") or frappe.db.get_value(
+			"Employee", {"status": "Active"}, "name"
+		)
+
+		# Complete full Buffing (10/10) using start_timer + complete_job_card(auto_submit=1)
+		jc_bu_name = frappe.db.get_value("Job Card", {"work_order": wo_bu.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_bu_name, qty=10.0)
+		jc_bu = frappe.get_doc("Job Card", jc_bu_name)
+		jc_bu.start_timer(start_time="2026-12-20 08:00:00", employees=[{"employee": emp}])
+		jc_bu.reload()
+		self.assertEqual(len(jc_bu.time_logs), 1)
+		jc_bu.complete_job_card(
+			qty=10.0,
+			process_loss_qty=0.0,
+			for_quantity=10.0,
+			end_time="2026-12-20 08:30:00",
+			auto_submit=1,
+		)
+		jc_bu.reload()
+		self.assertEqual(jc_bu.docstatus, 1)
+		self.assertEqual(flt(jc_bu.total_completed_qty), 10.0)
+		self.assertEqual(flt(jc_bu.process_loss_qty), 0.0)
+		self._run_wo_finish(wo_bu.name, 10.0)
+
+		# Anodising Job Card (qty=10): verify 0/10 blocks start_timer under v16.32.3 validate_transfer_qty
+		jc_an_1_name = frappe.db.get_value("Job Card", {"work_order": wo_an.name, "docstatus": 0}, "name")
+		jc_an_1 = frappe.get_doc("Job Card", jc_an_1_name)
+
+		orig_start_timer = JobCard.start_timer
+
+		def _v32_start_timer(doc_self, **kw):
+			doc_self.validate_transfer_qty()
+			return orig_start_timer(doc_self, **kw)
+
+		with patch("erpnext.manufacturing.doctype.job_card.job_card.JobCard.start_timer", autospec=True, side_effect=_v32_start_timer):
+			with self.assertRaises(frappe.ValidationError):
+				jc_an_1.start_timer(start_time="2026-12-20 09:00:00", employees="")
+
+		# Transfer 8 of 10 materials -> v16.32.3 start_timer MUST succeed (partial transfer 8 < 10)
+		self._run_jc_mtm(jc_an_1_name, qty=8.0)
+		jc_an_1.reload()
+		with patch("erpnext.manufacturing.doctype.job_card.job_card.JobCard.start_timer", autospec=True, side_effect=_v32_start_timer):
+			jc_an_1.start_timer(start_time="2026-12-20 09:00:00", employees=[{"employee": emp}])
+		jc_an_1.reload()
+		self.assertEqual(len(jc_an_1.time_logs), 1)
+
+		# Reproduce client UI state with assigned employee:
+		# 1) earlier duplicate open row (from_time set, completed_qty=0)
+		# 2) active open row with BLANK from_time and completed_qty=8
+		jc_an_1.append("time_logs", {"from_time": None, "completed_qty": 8.0, "employee": emp})
+		jc_an_1.save(ignore_permissions=True)
+		self.assertEqual(flt(jc_an_1.total_completed_qty), 8.0)
+
+		# Verify v16.32.3 split math passes qty=8, pending_qty=2, cycle for_quantity=10 (never 8+8=16!)
+		jc_an_1.pending_qty = 0.0
+		split_records = []
+		jc_an_1.validate_completion_qty_split = lambda kw: (
+			split_records.append(dict(kw)),
+			self.assertEqual(flt(kw.qty) + flt(kw.pending_qty) + flt(kw.process_loss_qty), flt(kw.for_quantity)),
+		)
+		orig_core_complete = JobCard.complete_job_card
+		def _v32_complete_wrapper(doc_self, **kw):
+			kw_d = frappe._dict(kw)
+			doc_self.validate_transfer_qty()
+			doc_self.for_quantity = flt(doc_self.total_completed_qty) + flt(kw_d.for_quantity)
+			if flt(kw_d.pending_qty) < 0:
+				frappe.throw("Pending quantity cannot be negative.")
+			doc_self.validate_completion_qty_split(kw_d)
+			doc_self.pending_qty = flt(kw_d.pending_qty)
+			return orig_core_complete(doc_self, **kw)
+
+		with patch("erpnext.manufacturing.doctype.job_card.job_card.JobCard.complete_job_card", autospec=True, side_effect=_v32_complete_wrapper):
+			jc_an_1.complete_job_card(
+				qty=8.0,
+				process_loss_qty=0.0,
+				for_quantity=10.0,
+				end_time="2026-12-20 09:30:00",
+				auto_submit=1,
+			)
+
+		self.assertEqual(len(split_records), 1)
+		self.assertEqual(flt(split_records[0]["qty"]), 8.0)
+		self.assertEqual(flt(split_records[0]["pending_qty"]), 2.0)
+		self.assertEqual(flt(split_records[0]["for_quantity"]), 10.0)
+		self.assertEqual(flt(getattr(jc_an_1, "pending_qty", 0.0)), 0.0)
+
+		jc_an_1.reload()
+		self.assertEqual(jc_an_1.docstatus, 1)
+		self.assertEqual(flt(jc_an_1.for_quantity), 8.0)
+		self.assertEqual(flt(jc_an_1.total_completed_qty), 8.0)
+		self.assertEqual(flt(jc_an_1.process_loss_qty), 0.0)
+		self.assertEqual(jc_an_1.status, "Completed")
+
+		wo_an.reload()
+		self.assertEqual(flt(wo_an.operations[0].completed_qty), 8.0)
+		self.assertEqual(flt(wo_an.operations[0].process_loss_qty), 0.0)
+		self.assertEqual(wo_an.operations[0].status, "Work in Progress")
+
+		# Finish batch 1 (8 pcs) and transfer 8 to Glossing
+		self._run_wo_finish(wo_an.name, 8.0)
+		jc_gl_1_name = frappe.db.get_value("Job Card", {"work_order": wo_gl.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_gl_1_name, qty=8.0)
+		_fill_and_submit_jc(jc_gl_1_name, 8.0)
+		self._run_wo_finish(wo_gl.name, 8.0)
+
+		# Batch 2 (remaining 2 pcs): also verify duplicate open time_logs without employee don't double-stamp 2+2=4
+		jc_an_2 = self._make_next_jc(wo_an, 2.0)
+		self.assertEqual(flt(jc_an_2.for_quantity), 2.0)
+		self._run_jc_mtm(jc_an_2.name, qty=2.0)
+		jc_an_2.reload()
+		jc_an_2.start_timer(start_time="2026-12-20 10:00:00", employees="")
+		jc_an_2.reload()
+		jc_an_2.append("time_logs", {"from_time": "2026-12-20 10:05:00", "completed_qty": 0.0})
+		jc_an_2.save(ignore_permissions=True)
+		jc_an_2.complete_job_card(
+			qty=2.0,
+			process_loss_qty=0.0,
+			for_quantity=2.0,
+			end_time="2026-12-20 10:20:00",
+			auto_submit=1,
+		)
+		jc_an_2.reload()
+		self.assertEqual(jc_an_2.docstatus, 1)
+		self.assertEqual(flt(jc_an_2.total_completed_qty), 2.0)
+		self.assertEqual(flt(jc_an_2.process_loss_qty), 0.0)
+
+		self._run_wo_finish(wo_an.name, 2.0)
+		wo_an.reload()
+		self.assertEqual(flt(wo_an.produced_qty), 10.0)
+		self.assertEqual(flt(wo_an.process_loss_qty), 0.0)
+		self.assertEqual(flt(wo_an.operations[0].completed_qty), 10.0)
+		self.assertEqual(wo_an.status, "Completed")
+
+		jc_gl_2 = self._make_next_jc(wo_gl, 2.0)
+		self._run_jc_mtm(jc_gl_2.name, qty=2.0)
+		_fill_and_submit_jc(jc_gl_2.name, 2.0)
+		self._run_wo_finish(wo_gl.name, 2.0)
+		wo_gl.reload()
+		self.assertEqual(flt(wo_gl.produced_qty), 10.0)
+		self.assertEqual(wo_gl.status, "Completed")
