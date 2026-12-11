@@ -33,6 +33,7 @@ app_include_py = [
 override_whitelisted_methods = {
     "erpnext.manufacturing.doctype.bom_creator.bom_creator.create_boms": "esoft_custom_bom.custom_bom.create_boms",
     "erpnext.manufacturing.doctype.job_card.job_card.make_stock_entry": "esoft_custom_bom.overrides.job_card.make_stock_entry",
+    "erpnext.manufacturing.doctype.work_order.work_order.make_material_request": "esoft_custom_bom.overrides.work_order.make_material_request",
 }
 
 

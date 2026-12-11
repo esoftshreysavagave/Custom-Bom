@@ -35,6 +35,7 @@ def validate_stock_entry_upstream_qty(doc, method=None):
 		return
 
 	validate_job_card_material_transfer_stock_entry(doc)
+	validate_global_work_order_manufacture_cap(doc)
 	validate_operation_warehouse_wo_qty_cap(doc)
 
 	if doc.purpose == "Material Transfer for Manufacture" and cint(doc.is_return):
@@ -257,12 +258,133 @@ def validate_job_card_material_transfer_stock_entry(doc) -> None:
 				)
 
 
+def validate_global_work_order_manufacture_cap(doc, *, for_update: bool = False) -> None:
+	"""
+	Globally prevent `Manufacture` Stock Entries from causing cumulative submitted
+	manufactured quantity (`SUM(fg_completed_qty)` across `docstatus = 1` entries)
+	to exceed `Work Order.qty`, regardless of `overproduction_percentage_for_work_order`,
+	`custom_use_operation_warehouses`, or `transfer_material_against`.
+	"""
+	if doc.docstatus >= 2 or doc.purpose != "Manufacture" or not doc.work_order:
+		return
+	if cint(doc.get("is_return")) or flt(doc.fg_completed_qty) <= 0:
+		return
+
+	if for_update:
+		row = frappe.db.sql(
+			"SELECT qty FROM `tabWork Order` WHERE name = %s FOR UPDATE",
+			(doc.work_order,),
+			as_dict=True,
+		)
+		wo_qty = flt(row[0].qty) if row else 0.0
+	else:
+		wo_qty = flt(frappe.db.get_value("Work Order", doc.work_order, "qty"))
+
+	if wo_qty <= 0:
+		return
+
+	precision = doc.precision("fg_completed_qty") or 2
+	if for_update:
+		# Locking read (FOR UPDATE) forces a current read under REPEATABLE READ,
+		# ensuring we see Stock Entries committed while waiting for the Work Order lock.
+		rows = frappe.db.sql(
+			"""
+			SELECT fg_completed_qty
+			FROM `tabStock Entry`
+			WHERE docstatus = 1
+			  AND work_order = %s
+			  AND purpose = 'Manufacture'
+			  AND IFNULL(is_return, 0) = 0
+			  AND name != %s
+			ORDER BY name
+			FOR UPDATE
+			""",
+			(doc.work_order, doc.name or ""),
+		)
+		other_mfg_fg = sum(flt(r[0]) for r in rows)
+	else:
+		res = frappe.db.sql(
+			"""
+			SELECT COALESCE(SUM(fg_completed_qty), 0)
+			FROM `tabStock Entry`
+			WHERE docstatus = 1
+			  AND work_order = %s
+			  AND purpose = 'Manufacture'
+			  AND IFNULL(is_return, 0) = 0
+			  AND name != %s
+			""",
+			(doc.work_order, doc.name or ""),
+		)
+		other_mfg_fg = flt(res[0][0]) if res and res[0] else 0.0
+	remaining_qty = max(0.0, flt(wo_qty - other_mfg_fg, precision))
+
+	if flt(other_mfg_fg + flt(doc.fg_completed_qty), precision) > flt(wo_qty, precision):
+		frappe.throw(
+			_(
+				"Cannot manufacture {0} units for Work Order {1}. Total manufactured quantity ({2}) "
+				"cannot exceed Work Order quantity ({3}) (only {4} units remain; already manufactured: {5})."
+			).format(
+				frappe.bold(flt(doc.fg_completed_qty, precision)),
+				frappe.bold(doc.work_order),
+				frappe.bold(flt(other_mfg_fg + flt(doc.fg_completed_qty), precision)),
+				frappe.bold(flt(wo_qty, precision)),
+				frappe.bold(remaining_qty),
+				frappe.bold(flt(other_mfg_fg, precision)),
+			),
+			title=_("Work Order Quantity Exceeded"),
+		)
+
+	wo_ops = frappe.get_all(
+		"Work Order Operation",
+		filters={"parent": doc.work_order},
+		fields=["name", "operation", "idx"],
+		order_by="idx asc",
+	)
+	if wo_ops:
+		from esoft_custom_bom.overrides.job_card import get_operation_released_good_qty
+
+		last_op = wo_ops[-1]
+		released_good = flt(get_operation_released_good_qty(doc.work_order, last_op.name), precision)
+		other_mfg_good_res = frappe.db.sql(
+			"""
+			SELECT COALESCE(SUM(fg_completed_qty - IFNULL(process_loss_qty, 0)), 0)
+			FROM `tabStock Entry`
+			WHERE docstatus = 1
+			  AND work_order = %s
+			  AND purpose = 'Manufacture'
+			  AND IFNULL(is_return, 0) = 0
+			  AND name != %s
+			""",
+			(doc.work_order, doc.name or ""),
+		)
+		other_mfg_good = flt(other_mfg_good_res[0][0]) if other_mfg_good_res and other_mfg_good_res[0] else 0.0
+		net_good = max(0.0, flt(flt(doc.fg_completed_qty) - flt(doc.get("process_loss_qty")), precision))
+		if flt(other_mfg_good + net_good, precision) > released_good:
+			remaining_eligible = max(0.0, flt(released_good - other_mfg_good, precision))
+			frappe.throw(
+				_(
+					"Cannot manufacture {0} units for Work Order {1}. Total manufactured quantity ({2}) "
+					"cannot exceed final operation {3} released good quantity ({4}) "
+					"(only {5} eligible units remain; already manufactured: {6})."
+				).format(
+					frappe.bold(net_good),
+					frappe.bold(doc.work_order),
+					frappe.bold(flt(other_mfg_good + net_good, precision)),
+					frappe.bold(last_op.operation),
+					frappe.bold(released_good),
+					frappe.bold(remaining_eligible),
+					frappe.bold(flt(other_mfg_good, precision)),
+				),
+				title=_("Eligible Operation Output Exceeded"),
+			)
+
+
 def validate_operation_warehouse_wo_qty_cap(doc) -> None:
 	"""
-	Prevent Manufacture / Material Consumption Stock Entries from exceeding Work Order `qty`
+	Prevent Material Consumption Stock Entries from exceeding Work Order `required_qty`
 	on Operation-Wise Warehouse Job-Card Work Orders even if global overproduction allowance is non-zero.
 	"""
-	if doc.purpose not in ("Manufacture", "Material Consumption for Manufacture"):
+	if doc.purpose != "Material Consumption for Manufacture":
 		return
 	if not doc.work_order:
 		return
@@ -273,35 +395,8 @@ def validate_operation_warehouse_wo_qty_cap(doc) -> None:
 	if cint(wo.track_semi_finished_goods):
 		return
 
-	precision = doc.precision("fg_completed_qty") or 2
 	item_prec = doc.precision("qty", "items") or 3
-	if doc.purpose == "Manufacture":
-		res = frappe.db.sql(
-			"""
-			SELECT SUM(fg_completed_qty)
-			FROM `tabStock Entry`
-			WHERE docstatus = 1
-			  AND work_order = %s
-			  AND purpose = 'Manufacture'
-			  AND name != %s
-			""",
-			(wo.name, doc.name or ""),
-		)
-		other_mfg_fg = flt(res[0][0]) if res and res[0] else 0.0
-		if flt(other_mfg_fg + flt(doc.fg_completed_qty), precision) > flt(wo.qty, precision):
-			frappe.throw(
-				_(
-					"Cannot manufacture {0} units for Work Order {1}. Total manufactured/processed quantity ({2}) "
-					"cannot exceed Work Order quantity ({3})."
-				).format(
-					frappe.bold(doc.fg_completed_qty),
-					frappe.bold(wo.name),
-					frappe.bold(flt(other_mfg_fg + flt(doc.fg_completed_qty), precision)),
-					frappe.bold(wo.qty),
-				),
-				title=_("Work Order Quantity Exceeded"),
-			)
-	elif doc.purpose == "Material Consumption for Manufacture":
+	if doc.purpose == "Material Consumption for Manufacture":
 		req_by_item = {}
 		consumed_by_item = {}
 		for r in wo.get("required_items") or []:

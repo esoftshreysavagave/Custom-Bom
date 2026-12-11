@@ -2,12 +2,166 @@
 # For license information, please see license.txt
 
 import frappe
-from erpnext.stock.doctype.stock_entry.stock_entry import StockEntry
+from erpnext.stock.doctype.stock_entry.stock_entry import (
+	OperationsNotCompleteError,
+	StockEntry,
+)
 from frappe import _
-from frappe.utils import flt
+from frappe.utils import cint, flt
+
+from esoft_custom_bom.manufacturing.stock_entry import validate_global_work_order_manufacture_cap
 
 
 class CustomStockEntry(StockEntry):
+	def before_validate(self):
+		if hasattr(super(), "before_validate"):
+			super().before_validate()
+		self.apply_operation_wise_stock_entry_warehouses()
+
+	def get_items(self):
+		res = super().get_items()
+		self.apply_operation_wise_stock_entry_warehouses()
+		return res
+
+	def apply_operation_wise_stock_entry_warehouses(self):
+		if (
+			self.docstatus >= 2
+			or not self.work_order
+			or self.purpose not in ("Material Transfer for Manufacture", "Manufacture")
+			or cint(self.get("is_return"))
+		):
+			return
+
+		wo = frappe.get_cached_doc("Work Order", self.work_order)
+		ops = sorted(wo.get("operations") or [], key=lambda r: r.idx or 0)
+		if not ops:
+			return
+
+		op_idx = len(ops) - 1 if self.purpose == "Manufacture" else 0
+		if self.job_card:
+			jc = frappe.get_cached_doc("Job Card", self.job_card)
+			matched = next(
+				(i for i, r in enumerate(ops) if r.name == jc.operation_id or r.operation == jc.operation),
+				None,
+			)
+			if matched is not None:
+				op_idx = matched
+
+		cur_op = ops[op_idx]
+		wh_matches = frappe.get_all(
+			"Warehouse",
+			filters={
+				"custom_operation": cur_op.operation,
+				"company": wo.company,
+				"disabled": 0,
+				"is_group": 0,
+			},
+			pluck="name",
+		)
+		if len(wh_matches) > 1:
+			frappe.throw(
+				_("Multiple active Warehouses are mapped to Operation {0} for company {1}: {2}.").format(
+					frappe.bold(cur_op.operation),
+					frappe.bold(wo.company),
+					", ".join(wh_matches),
+				)
+			)
+		op_wh = wh_matches[0] if wh_matches else (
+			frappe.get_cached_value("Operation", cur_op.operation, "custom_operation_warehouse")
+			if cint(wo.get("custom_use_operation_warehouses"))
+			else None
+		)
+		if not op_wh:
+			return
+
+		wh_info = frappe.db.get_value("Warehouse", op_wh, ["company", "disabled"], as_dict=True)
+		if not wh_info or cint(wh_info.disabled) or wh_info.company != wo.company:
+			frappe.throw(
+				_("Operation {0} warehouse {1} is missing, disabled, or does not belong to company {2}.").format(
+					frappe.bold(cur_op.operation), frappe.bold(op_wh), frappe.bold(wo.company)
+				)
+			)
+
+		if self.purpose == "Material Transfer for Manufacture":
+			if op_idx == 0:
+				abbr = frappe.get_cached_value("Company", wo.company, "abbr")
+				stores_wh = wo.get("source_warehouse") or (f"Stores - {abbr}" if abbr and frappe.db.exists("Warehouse", f"Stores - {abbr}") else None)
+				source_wh = stores_wh
+			else:
+				source_wh = wo.wip_warehouse
+
+			if source_wh:
+				self.from_warehouse = source_wh
+			self.to_warehouse = op_wh
+			for row in self.get("items") or []:
+				if source_wh and not row.s_warehouse:
+					row.s_warehouse = source_wh
+				elif source_wh and op_idx > 0:
+					row.s_warehouse = source_wh
+				row.t_warehouse = op_wh
+		elif self.purpose == "Manufacture":
+			self.from_warehouse = op_wh
+			target_wh = wo.fg_warehouse if op_idx == len(ops) - 1 else (wo.wip_warehouse or wo.fg_warehouse)
+			if target_wh:
+				self.to_warehouse = target_wh
+			for row in self.get("items") or []:
+				if row.is_finished_item and target_wh:
+					row.t_warehouse = target_wh
+				elif not row.is_finished_item:
+					row.s_warehouse = op_wh
+
+	def validate_work_order(self):
+		if (
+			self.purpose == "Material Transfer for Manufacture"
+			and self.work_order
+			and not cint(self.get("is_return"))
+		):
+			from esoft_custom_bom.overrides.work_order import get_downstream_requestable_qty
+
+			info = get_downstream_requestable_qty(self.work_order)
+			if info.get("has_upstream"):
+				eligible = flt(info.get("eligible_wo_qty"))
+				if flt(self.fg_completed_qty) > eligible:
+					frappe.throw(
+						_(
+							"Cannot transfer {0} units for Work Order {1}. Only {2} units are eligible based on upstream completed good quantity."
+						).format(
+							frappe.bold(flt(self.fg_completed_qty)),
+							frappe.bold(self.work_order),
+							frappe.bold(eligible),
+						),
+						title=_("Upstream Output Limit Exceeded"),
+					)
+		try:
+			super().validate_work_order()
+		except OperationsNotCompleteError:
+			if self.purpose == "Manufacture" and self.work_order and not cint(self.get("is_return")):
+				validate_global_work_order_manufacture_cap(self)
+			else:
+				raise
+
+	def before_submit(self):
+		if hasattr(super(), "before_submit"):
+			super().before_submit()
+		validate_global_work_order_manufacture_cap(self, for_update=True)
+
+	def on_submit(self):
+		validate_global_work_order_manufacture_cap(self, for_update=True)
+		if hasattr(super(), "on_submit"):
+			super().on_submit()
+		if self.purpose == "Manufacture" and self.work_order:
+			from esoft_custom_bom.overrides.work_order import sync_work_order_production_fields
+
+			sync_work_order_production_fields(self.work_order)
+
+	def on_cancel(self):
+		if hasattr(super(), "on_cancel"):
+			super().on_cancel()
+		if self.purpose == "Manufacture" and self.work_order:
+			from esoft_custom_bom.overrides.work_order import sync_work_order_production_fields
+
+			sync_work_order_production_fields(self.work_order)
+
 	def set_process_loss_qty(self):
 		"""
 		Prevent ERPNext from re-applying already-booked `Work Order Operation.process_loss_qty`

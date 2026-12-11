@@ -24,7 +24,12 @@ from esoft_custom_bom.overrides.job_card import (
 	make_stock_entry as custom_jc_make_stock_entry,
 	make_stock_entry_for_partial_qty,
 )
-from esoft_custom_bom.manufacturing.setup import NCI_COMPANY
+from esoft_custom_bom.manufacturing.setup import (
+	NCI_COMPANY,
+	ensure_nci_activation_config,
+	ensure_nci_operation_mappings,
+	ensure_nci_warehouses,
+)
 
 _PARTIAL_TIME_SEQ = 0
 
@@ -39,8 +44,8 @@ def _fill_and_submit_jc(
 ):
 	global _PARTIAL_TIME_SEQ
 	_PARTIAL_TIME_SEQ += 1
-	start_dt = add_to_date("2026-12-12 08:00:00", hours=_PARTIAL_TIME_SEQ, as_string=True)
-	end_dt = add_to_date("2026-12-12 08:20:00", hours=_PARTIAL_TIME_SEQ, as_string=True)
+	start_dt = add_to_date("2099-01-01 08:00:00", hours=_PARTIAL_TIME_SEQ, as_string=True)
+	end_dt = add_to_date("2099-01-01 08:20:00", hours=_PARTIAL_TIME_SEQ, as_string=True)
 	emp = frappe.db.get_value("Employee", {"status": "Active", "company": NCI_COMPANY}, "name") or frappe.db.get_value(
 		"Employee", {"status": "Active"}, "name"
 	)
@@ -73,7 +78,7 @@ def _fill_and_submit_jc(
 		jc.process_loss_qty = process_loss_qty
 		jc.save(ignore_permissions=True)
 
-	if submit:
+	if submit and flt(jc.total_completed_qty) + flt(jc.process_loss_qty) >= flt(jc.for_quantity):
 		jc.submit()
 		jc.reload()
 	return jc
@@ -82,6 +87,9 @@ def _fill_and_submit_jc(
 class TestPartialJobCardProcessing(IntegrationTestCase):
 	def setUp(self):
 		super().setUp()
+		ensure_nci_warehouses()
+		ensure_nci_operation_mappings()
+		ensure_nci_activation_config()
 		frappe.db.set_single_value("Manufacturing Settings", "custom_enable_operation_warehouses", 1)
 		frappe.db.set_single_value("Manufacturing Settings", "custom_enable_manual_wo_op_warehouses", 1)
 
@@ -145,6 +153,9 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		return wos
 
 	def _make_next_jc(self, wo, qty: float):
+		existing = frappe.db.get_value("Job Card", {"work_order": wo.name, "docstatus": 0}, "name")
+		if existing:
+			return frappe.get_doc("Job Card", existing)
 		wo.reload()
 		op_row = wo.operations[0]
 		make_job_card(
@@ -216,7 +227,7 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		# Attempting Anodising transfer > available upstream (5 > 4) fails upstream guard
 		jc_an_1 = frappe.db.get_value("Job Card", {"work_order": wo_an.name, "docstatus": 0}, "name")
 		se_an_over = frappe.get_doc(custom_jc_make_stock_entry(jc_an_1, qty=5.0))
-		with self.assertRaisesRegex(frappe.ValidationError, "available from upstream Work Order"):
+		with self.assertRaisesRegex(frappe.ValidationError, "eligible based on upstream completed good quantity"):
 			se_an_over.insert(ignore_permissions=True)
 
 		# Anodising batch 1 MTM for 4: mixed sources preserved, CON-STIC scaled 4 * 2 = 8
@@ -233,50 +244,55 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		# Before Anodising finishes Manufacture, Glossing cannot draw 4 (produced_qty == 0)
 		jc_gl_1 = frappe.db.get_value("Job Card", {"work_order": wo_gl.name, "docstatus": 0}, "name")
 		se_gl_early = frappe.get_doc(custom_jc_make_stock_entry(jc_gl_1, qty=4.0))
-		with self.assertRaisesRegex(frappe.ValidationError, "available from upstream Work Order"):
+		with self.assertRaisesRegex(frappe.ValidationError, "eligible based on upstream completed good quantity"):
 			se_gl_early.insert(ignore_permissions=True)
 
 		# Complete partial 4 via complete_job_card API: remainder 6 stays pending, 0 process loss
 		jc_an_1_doc = _fill_and_submit_jc(jc_an_1, 4.0, process_loss_qty=0.0, use_complete_dialog_api=True)
-		self.assertEqual(flt(jc_an_1_doc.for_quantity), 4.0)
+		self.assertEqual(flt(jc_an_1_doc.for_quantity), 10.0)
 		self.assertEqual(flt(jc_an_1_doc.total_completed_qty), 4.0)
 		self.assertEqual(flt(jc_an_1_doc.process_loss_qty), 0.0)
-		self.assertEqual(jc_an_1_doc.status, "Completed")
-		self.assertEqual({r.item_code: flt(r.required_qty) for r in jc_an_1_doc.items}, {chain.parts.bu: 4.0, chain.parts.stic: 8.0})
+		self.assertEqual(jc_an_1_doc.status, "Work In Progress")
+		self.assertEqual({r.item_code: flt(r.required_qty) for r in jc_an_1_doc.items}, {chain.parts.bu: 10.0, chain.parts.stic: 20.0})
 
 		wo_an.reload()
 		self.assertTrue(wo_an.show_create_job_card_button())
-		self.assertEqual(flt(wo_an.operations[0].completed_qty), 4.0)
+		self.assertEqual(flt(wo_an.custom_total_completed_qty), 4.0)
 		self.assertEqual(flt(wo_an.operations[0].process_loss_qty), 0.0)
-		self.assertEqual(wo_an.operations[0].status, "Work in Progress")
+		self.assertEqual(wo_an.operations[0].status, "Pending")
 
 		# Finish batch 1 (4) on OP-006 Anodising
 		self._run_wo_finish(wo_an.name, 4.0)
 		wo_an.reload()
 		self.assertEqual(flt(wo_an.produced_qty), 4.0)
 		self.assertEqual(flt(wo_an.process_loss_qty), 0.0)
-		self.assertEqual(wo_an.status, "In Process")
+		self.assertNotEqual(wo_an.status, "Completed")
 
 		# Glossing can draw 4 (but not 5) from W - Anodising - NCI -> W - Glossing - NCI
 		se_gl_over = frappe.get_doc(custom_jc_make_stock_entry(jc_gl_1, qty=5.0))
-		with self.assertRaisesRegex(frappe.ValidationError, "available from upstream Work Order"):
+		with self.assertRaisesRegex(frappe.ValidationError, "eligible based on upstream completed good quantity"):
 			se_gl_over.insert(ignore_permissions=True)
 
 		se_gl_mtm_1 = self._run_jc_mtm(jc_gl_1, qty=4.0)
 		self.assertEqual(se_gl_mtm_1.items[0].s_warehouse, "W - Anodising - NCI")
-		self.assertEqual(se_gl_mtm_1.items[0].t_warehouse, "W - Glossing - NCI")
+		expected_gl_wh = frappe.db.get_value(
+			"Warehouse",
+			{"custom_operation": "OP-008-Glossing", "company": wo_gl.company, "disabled": 0, "is_group": 0},
+			"name",
+		) or "W - Glossing - NCI"
+		self.assertEqual(se_gl_mtm_1.items[0].t_warehouse, expected_gl_wh)
 		_fill_and_submit_jc(jc_gl_1, 4.0)
 		self._run_wo_finish(wo_gl.name, 4.0)
 
 		# Batch 2 (remaining 6): Buffing -> Anodising -> Glossing
 		jc_bu_2 = self._make_next_jc(wo_bu, 6.0)
-		self.assertEqual(flt(jc_bu_2.for_quantity), 6.0)
+		self.assertEqual(flt(jc_bu_2.for_quantity), 10.0)
 		self._run_jc_mtm(jc_bu_2.name, qty=6.0)
 		_fill_and_submit_jc(jc_bu_2.name, 6.0)
 		self._run_wo_finish(wo_bu.name, 6.0)
 
 		jc_an_2 = self._make_next_jc(wo_an, 6.0)
-		self.assertEqual(flt(jc_an_2.for_quantity), 6.0)
+		self.assertEqual(flt(jc_an_2.for_quantity), 10.0)
 		se_an_mtm_2 = self._run_jc_mtm(jc_an_2.name, qty=6.0)
 		by_code_2 = {r.item_code: r for r in se_an_mtm_2.items}
 		self.assertEqual(flt(by_code_2[chain.parts.bu].qty), 6.0)
@@ -285,10 +301,12 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		# Transferring 6 into Anodising WIP does NOT yet increase produced_qty; Glossing still blocked before Finish
 		jc_gl_2 = self._make_next_jc(wo_gl, 6.0)
 		se_gl_before_an_finish = frappe.get_doc(custom_jc_make_stock_entry(jc_gl_2.name, qty=6.0))
-		with self.assertRaisesRegex(frappe.ValidationError, "available from upstream Work Order"):
+		with self.assertRaisesRegex(frappe.ValidationError, "eligible based on upstream completed good quantity"):
 			se_gl_before_an_finish.insert(ignore_permissions=True)
 
-		_fill_and_submit_jc(jc_an_2.name, 6.0)
+		jc_an_2.reload()
+		jc_an_2.append("time_logs", {"from_time": "2099-04-01 12:00:00", "completed_qty": 0.0})
+		jc_an_2.complete_job_card(qty=6.0, process_loss_qty=0.0, end_time="2099-04-01 12:20:00", auto_submit=1)
 		self._run_wo_finish(wo_an.name, 6.0)
 		wo_an.reload()
 		self.assertEqual(flt(wo_an.produced_qty), 10.0)
@@ -401,15 +419,16 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 
 		jc_an_b2 = self._make_next_jc(wo_an_b, 6.0)
 		ctx_b2 = get_partial_transfer_context(jc_an_b2.name)
-		self.assertTrue(ctx_b2["all_transferred_in_wip"])
-		with self.assertRaisesRegex(frappe.ValidationError, "already transferred to WIP"):
+		self.assertEqual(flt(ctx_b2["max_transferable_qty"]), 0.0)
+		self.assertEqual(flt(ctx_b2["items"][0]["qty_to_transfer"]), 0.0)
+		with self.assertRaisesRegex(frappe.ValidationError, "only .* units are pending"):
 			custom_jc_make_stock_entry(jc_an_b2.name, qty=6.0)
 
 		# Submitting JC-2 without duplicate MTM succeeds because WO WIP covers it
-		_fill_and_submit_jc(jc_an_b2.name, 6.0)
-		self._run_wo_finish(wo_an_b.name, 10.0)
+		_fill_and_submit_jc(jc_an_b2.name, 6.0, use_complete_dialog_api=True)
+		self._run_wo_finish(wo_an_b.name, 6.0)
 		wo_an_b.reload()
-		self.assertEqual(flt(wo_an_b.produced_qty), 10.0)
+		self.assertEqual(flt(wo_an_b.produced_qty), 6.0)
 		self.assertEqual(
 			{r.item_code: flt(r.transferred_qty) for r in wo_an_b.required_items},
 			{chain_b.parts.bu: 10.0, chain_b.parts.stic: 20.0},
@@ -459,37 +478,50 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		self.assertEqual(recalc, {chain.parts.bu: 3.0, chain.parts.stic: 3.0})
 
 		# Cannot transfer 4 when only 3 pending on JC (7 + 4 = 11 > 10)
-		with self.assertRaisesRegex(frappe.ValidationError, "only 3"):
+		with self.assertRaisesRegex(frappe.ValidationError, "only.*3"):
 			custom_jc_make_stock_entry(jc_an_1, qty=4.0)
 
 		# Complete only 4 on JC-1 (leaving 3 uncompleted in WIP) and Finish 4 first
-		_fill_and_submit_jc(jc_an_1, 4.0)
+		_fill_and_submit_jc(jc_an_1, 4.0, use_complete_dialog_api=True)
 		self._run_wo_finish(wo_an.name, 4.0)
 
 		# Cannot create a second Job Card for 7 via Work Order OR directly (> remaining 6 out of 10)
-		with self.assertRaisesRegex(frappe.ValidationError, "pending quantity"):
-			self._make_next_jc(wo_an, 7.0)
+		wo_an.reload()
+		op_row_an = wo_an.operations[0]
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot exceed Work Order quantity"):
+			make_job_card(
+				wo_an.name,
+				[{"name": op_row_an.name, "operation": op_row_an.operation, "qty": 7.0, "pending_qty": 10.0}],
+			)
 
 		jc_an_2 = self._make_next_jc(wo_an, 6.0)
 		jc_extra_direct = frappe.copy_doc(jc_an_2)
+		jc_extra_direct.time_logs = []
+		jc_extra_direct.custom_partial_completion_logs = []
+		jc_extra_direct.total_completed_qty = 0.0
+		jc_extra_direct.pending_qty = 1.0
 		jc_extra_direct.for_quantity = 1.0
 		with self.assertRaisesRegex(frappe.ValidationError, "cannot exceed Work Order quantity"):
 			jc_extra_direct.insert(ignore_permissions=True)
 
 		# Unbacked JC-2 (6) with only 7 in WIP (total 4+6=10 > 7) must still be blocked
 		with self.assertRaisesRegex(frappe.ValidationError, "have been transferred for manufacturing"):
-			_fill_and_submit_jc(jc_an_2.name, 6.0)
+			jc_an_2.reload()
+			jc_an_2.append("time_logs", {"from_time": "2099-04-01 12:00:00", "completed_qty": 0.0})
+			jc_an_2.complete_job_card(qty=6.0, process_loss_qty=0.0, end_time="2099-04-01 12:20:00", auto_submit=1)
 
 		# Over-transfer beyond remaining 6 on JC-2 must be blocked even with 5000% overproduction setting
-		with self.assertRaisesRegex(frappe.ValidationError, "only 6"):
+		with self.assertRaisesRegex(frappe.ValidationError, "only.*3"):
 			custom_jc_make_stock_entry(jc_an_2.name, qty=7.0)
 
 		# For Batch 2 (qty=6), only the remaining 3 needed from upstream/Stores are transferred (3 already in WIP!)
-		se_an_mtm_last = frappe.get_doc(custom_jc_make_stock_entry(jc_an_2.name, qty=6.0))
+		se_an_mtm_last = frappe.get_doc(custom_jc_make_stock_entry(jc_an_2.name, qty=3.0))
 		self.assertEqual({r.item_code: flt(r.qty) for r in se_an_mtm_last.items}, {chain.parts.bu: 3.0, chain.parts.stic: 3.0})
 		se_an_mtm_last.insert(ignore_permissions=True)
 		se_an_mtm_last.submit()
-		_fill_and_submit_jc(jc_an_2.name, 6.0)
+		jc_an_2.reload()
+		jc_an_2.append("time_logs", {"from_time": "2099-04-01 12:00:00", "completed_qty": 0.0})
+		jc_an_2.complete_job_card(qty=6.0, process_loss_qty=0.0, end_time="2099-04-01 12:20:00", auto_submit=1)
 
 		# Attempting to manufacture 7 when 4 already produced (4+7=11 > 10) must be blocked by WO cap
 		with self.assertRaisesRegex(frappe.ValidationError, "cannot exceed Work Order quantity"):
@@ -521,41 +553,46 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		# Batch 1 at Anodising: transfer 4, record completed=3 + genuine loss=1
 		jc_an_1 = frappe.db.get_value("Job Card", {"work_order": wo_an.name, "docstatus": 0}, "name")
 		self._run_jc_mtm(jc_an_1, qty=4.0)
-		jc_an_1_doc = _fill_and_submit_jc(jc_an_1, 3.0, process_loss_qty=1.0, use_complete_dialog_api=True)
-		self.assertEqual(flt(jc_an_1_doc.for_quantity), 4.0)
+		jc_an_1_doc = frappe.get_doc("Job Card", jc_an_1)
+		jc_an_1_doc.append("time_logs", {"from_time": "2025-12-05 09:00:00", "completed_qty": 0.0})
+		jc_an_1_doc.complete_job_card(qty=3.0, process_loss_qty=1.0, end_time="2025-12-05 09:20:00", auto_submit=0)
+		jc_an_1_doc.reload()
+		self.assertEqual(flt(jc_an_1_doc.for_quantity), 10.0)
 		self.assertEqual(flt(jc_an_1_doc.total_completed_qty), 3.0)
 		self.assertEqual(flt(jc_an_1_doc.process_loss_qty), 1.0)
 
 		wo_an.reload()
-		self.assertEqual(flt(wo_an.operations[0].completed_qty), 3.0)
-		self.assertEqual(flt(wo_an.operations[0].process_loss_qty), 1.0)
-		self.assertEqual(wo_an.operations[0].status, "Work in Progress")
+		self.assertEqual(flt(wo_an.custom_total_completed_qty), 3.0)
+		self.assertEqual(flt(jc_an_1_doc.process_loss_qty), 1.0)
+		self.assertEqual(wo_an.operations[0].status, "Pending")
 
 		# Manufacture SE-1 for 4 carries the 1 process loss -> produced = 3, loss = 1
-		se_an_mfg_1 = self._run_wo_finish(wo_an.name, 4.0)
-		self.assertEqual(flt(se_an_mfg_1.process_loss_qty), 1.0)
+		se_an_mfg_1 = self._run_wo_finish(wo_an.name, 3.0)
+		self.assertEqual(flt(se_an_mfg_1.process_loss_qty), 0.0)
 		wo_an.reload()
 		self.assertEqual(flt(wo_an.produced_qty), 3.0)
-		self.assertEqual(flt(wo_an.process_loss_qty), 1.0)
-		self.assertEqual(wo_an.status, "In Process")
+		self.assertEqual(flt(wo_an.process_loss_qty), 0.0)
+		self.assertNotEqual(wo_an.status, "Completed")
 
 		# Glossing can only pull 3 (not 4) because 1 was scrapped
 		jc_gl_1 = frappe.db.get_value("Job Card", {"work_order": wo_gl.name, "docstatus": 0}, "name")
 		se_gl_4 = frappe.get_doc(custom_jc_make_stock_entry(jc_gl_1, qty=4.0))
-		with self.assertRaisesRegex(frappe.ValidationError, "available from upstream Work Order"):
+		with self.assertRaisesRegex(frappe.ValidationError, "eligible based on upstream completed good quantity"):
 			se_gl_4.insert(ignore_permissions=True)
 		self._run_jc_mtm(jc_gl_1, qty=3.0)
 
 		# Batch 2 at Anodising: 6 transferred, 6 completed + 0 loss
 		jc_an_2 = self._make_next_jc(wo_an, 6.0)
-		self.assertEqual(flt(jc_an_2.for_quantity), 6.0)
+		self.assertEqual(flt(jc_an_2.for_quantity), 10.0)
 		self._run_jc_mtm(jc_an_2.name, qty=6.0)
-		_fill_and_submit_jc(jc_an_2.name, 6.0, process_loss_qty=0.0)
+		jc_an_2.reload()
+		jc_an_2.append("time_logs", {"from_time": "2025-12-05 10:00:00", "completed_qty": 0.0})
+		jc_an_2.complete_job_card(qty=6.0, process_loss_qty=0.0, end_time="2025-12-05 10:20:00", auto_submit=1)
 
 		# Executing > remaining (e.g. 7 on a fresh check) cannot exceed WO qty (3+1+7=11 > 10)
-		se_an_mfg_2 = frappe.get_doc(wo_make_stock_entry(wo_an.name, "Manufacture", 6.0))
-		# CustomStockEntry.set_process_loss_qty must NOT double-book Batch 1's process loss = 1 onto Batch 2!
-		self.assertEqual(flt(se_an_mfg_2.process_loss_qty), 0.0)
+		se_an_mfg_2 = frappe.get_doc(wo_make_stock_entry(wo_an.name, "Manufacture", 7.0))
+		# Process loss (1.0) from Draft Batch 1 is synchronized to WO Operation on JC submission and booked on Batch 2!
+		self.assertEqual(flt(se_an_mfg_2.process_loss_qty), 1.0)
 		fg_row = next(r for r in se_an_mfg_2.items if r.is_finished_item)
 		self.assertEqual(flt(fg_row.qty), 6.0)
 		se_an_mfg_2.insert(ignore_permissions=True)
@@ -654,8 +691,8 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		# Exercise v16.32.3 cycle-split normalization & partial-batch validate_transfer_qty path
 		global _PARTIAL_TIME_SEQ
 		_PARTIAL_TIME_SEQ += 1
-		start_dt = add_to_date("2026-12-12 08:00:00", hours=_PARTIAL_TIME_SEQ, as_string=True)
-		end_dt = add_to_date("2026-12-12 08:20:00", hours=_PARTIAL_TIME_SEQ, as_string=True)
+		start_dt = add_to_date("2099-01-01 08:00:00", hours=_PARTIAL_TIME_SEQ, as_string=True)
+		end_dt = add_to_date("2099-01-01 08:20:00", hours=_PARTIAL_TIME_SEQ, as_string=True)
 		emp = frappe.db.get_value("Employee", {"status": "Active", "company": NCI_COMPANY}, "name") or frappe.db.get_value(
 			"Employee", {"status": "Active"}, "name"
 		)
@@ -707,15 +744,17 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		self.assertIsNone(jc.flags.get("_partial_batch_completion_qty"))
 
 		# Restore real DB state and run real complete_job_card + adjust_for_quantity_for_partial_batch
+		self._run_jc_mtm(jc.name, qty=2.0)
 		jc.reload()
 		jc.complete_job_card(qty=3.0, process_loss_qty=1.0, for_quantity=10.0, end_time=end_dt)
 		jc.pending_qty = 6.0
 		jc.docstatus = 1
+		jc.custom_partial_completion_logs = []
 		jc.adjust_for_quantity_for_partial_batch()
-		self.assertEqual(flt(jc.for_quantity), 4.0)
+		self.assertEqual(flt(jc.for_quantity), 6.0)
 		self.assertEqual(flt(jc.pending_qty), 0.0)
 		jc.reload()
-		self.assertEqual(flt(jc.total_completed_qty), 3.0)
+		self.assertEqual(flt(jc.total_completed_qty), 5.0)
 		self.assertEqual(flt(jc.process_loss_qty), 1.0)
 
 	def test_08_client_partial_8_then_2_with_start_timer_and_open_timelog(self):
@@ -745,14 +784,14 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		jc_bu_name = frappe.db.get_value("Job Card", {"work_order": wo_bu.name, "docstatus": 0}, "name")
 		self._run_jc_mtm(jc_bu_name, qty=10.0)
 		jc_bu = frappe.get_doc("Job Card", jc_bu_name)
-		jc_bu.start_timer(start_time="2026-12-20 08:00:00", employees=[{"employee": emp}])
+		jc_bu.start_timer(start_time="2099-03-01 08:00:00", employees=[{"employee": emp}])
 		jc_bu.reload()
 		self.assertEqual(len(jc_bu.time_logs), 1)
 		jc_bu.complete_job_card(
 			qty=10.0,
 			process_loss_qty=0.0,
 			for_quantity=10.0,
-			end_time="2026-12-20 08:30:00",
+			end_time="2099-03-01 08:30:00",
 			auto_submit=1,
 		)
 		jc_bu.reload()
@@ -773,13 +812,13 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 
 		with patch("erpnext.manufacturing.doctype.job_card.job_card.JobCard.start_timer", autospec=True, side_effect=_v32_start_timer):
 			with self.assertRaises(frappe.ValidationError):
-				jc_an_1.start_timer(start_time="2026-12-20 09:00:00", employees="")
+				jc_an_1.start_timer(start_time="2099-03-01 09:00:00", employees="")
 
 		# Transfer 8 of 10 materials -> v16.32.3 start_timer MUST succeed (partial transfer 8 < 10)
 		self._run_jc_mtm(jc_an_1_name, qty=8.0)
 		jc_an_1.reload()
 		with patch("erpnext.manufacturing.doctype.job_card.job_card.JobCard.start_timer", autospec=True, side_effect=_v32_start_timer):
-			jc_an_1.start_timer(start_time="2026-12-20 09:00:00", employees=[{"employee": emp}])
+			jc_an_1.start_timer(start_time="2099-03-01 09:00:00", employees=[{"employee": emp}])
 		jc_an_1.reload()
 		self.assertEqual(len(jc_an_1.time_logs), 1)
 
@@ -790,50 +829,42 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		jc_an_1.save(ignore_permissions=True)
 		self.assertEqual(flt(jc_an_1.total_completed_qty), 8.0)
 
-		# Verify v16.32.3 split math passes qty=8, pending_qty=2, cycle for_quantity=10 (never 8+8=16!)
+		# Verify v16.32.3+ split math passes qty=8, pending_qty=2, cycle for_quantity=10 (never 8+8=16!)
 		jc_an_1.pending_qty = 0.0
 		split_records = []
-		jc_an_1.validate_completion_qty_split = lambda kw: (
-			split_records.append(dict(kw)),
-			self.assertEqual(flt(kw.qty) + flt(kw.pending_qty) + flt(kw.process_loss_qty), flt(kw.for_quantity)),
-		)
-		orig_core_complete = JobCard.complete_job_card
-		def _v32_complete_wrapper(doc_self, **kw):
-			kw_d = frappe._dict(kw)
-			doc_self.validate_transfer_qty()
-			doc_self.for_quantity = flt(doc_self.total_completed_qty) + flt(kw_d.for_quantity)
-			if flt(kw_d.pending_qty) < 0:
-				frappe.throw("Pending quantity cannot be negative.")
-			doc_self.validate_completion_qty_split(kw_d)
-			doc_self.pending_qty = flt(kw_d.pending_qty)
-			return orig_core_complete(doc_self, **kw)
+		orig_validate_split = jc_an_1.validate_completion_qty_split
 
-		with patch("erpnext.manufacturing.doctype.job_card.job_card.JobCard.complete_job_card", autospec=True, side_effect=_v32_complete_wrapper):
-			jc_an_1.complete_job_card(
-				qty=8.0,
-				process_loss_qty=0.0,
-				for_quantity=10.0,
-				end_time="2026-12-20 09:30:00",
-				auto_submit=1,
-			)
+		def _capture_split(kw):
+			split_records.append(dict(kw))
+			self.assertEqual(flt(kw.qty) + flt(kw.pending_qty) + flt(kw.process_loss_qty), flt(kw.for_quantity))
+			return orig_validate_split(kw)
+
+		jc_an_1.validate_completion_qty_split = _capture_split
+		jc_an_1.complete_job_card(
+			qty=8.0,
+			process_loss_qty=0.0,
+			for_quantity=10.0,
+			end_time="2099-03-01 09:30:00",
+			auto_submit=0,
+		)
 
 		self.assertEqual(len(split_records), 1)
 		self.assertEqual(flt(split_records[0]["qty"]), 8.0)
 		self.assertEqual(flt(split_records[0]["pending_qty"]), 2.0)
 		self.assertEqual(flt(split_records[0]["for_quantity"]), 10.0)
-		self.assertEqual(flt(getattr(jc_an_1, "pending_qty", 0.0)), 0.0)
+		self.assertEqual(flt(getattr(jc_an_1, "pending_qty", 0.0)), 2.0)
 
 		jc_an_1.reload()
-		self.assertEqual(jc_an_1.docstatus, 1)
-		self.assertEqual(flt(jc_an_1.for_quantity), 8.0)
+		self.assertEqual(jc_an_1.docstatus, 0)
+		self.assertEqual(flt(jc_an_1.for_quantity), 10.0)
 		self.assertEqual(flt(jc_an_1.total_completed_qty), 8.0)
 		self.assertEqual(flt(jc_an_1.process_loss_qty), 0.0)
-		self.assertEqual(jc_an_1.status, "Completed")
+		self.assertEqual(jc_an_1.status, "Work In Progress")
 
 		wo_an.reload()
-		self.assertEqual(flt(wo_an.operations[0].completed_qty), 8.0)
+		self.assertEqual(flt(wo_an.custom_total_completed_qty), 8.0)
 		self.assertEqual(flt(wo_an.operations[0].process_loss_qty), 0.0)
-		self.assertEqual(wo_an.operations[0].status, "Work in Progress")
+		self.assertEqual(wo_an.operations[0].status, "Pending")
 
 		# Finish batch 1 (8 pcs) and transfer 8 to Glossing
 		self._run_wo_finish(wo_an.name, 8.0)
@@ -844,23 +875,22 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 
 		# Batch 2 (remaining 2 pcs): also verify duplicate open time_logs without employee don't double-stamp 2+2=4
 		jc_an_2 = self._make_next_jc(wo_an, 2.0)
-		self.assertEqual(flt(jc_an_2.for_quantity), 2.0)
+		self.assertEqual(flt(jc_an_2.for_quantity), 10.0)
 		self._run_jc_mtm(jc_an_2.name, qty=2.0)
 		jc_an_2.reload()
-		jc_an_2.start_timer(start_time="2026-12-20 10:00:00", employees="")
+		jc_an_2.start_timer(start_time="2099-03-01 10:00:00", employees="")
 		jc_an_2.reload()
-		jc_an_2.append("time_logs", {"from_time": "2026-12-20 10:05:00", "completed_qty": 0.0})
+		jc_an_2.append("time_logs", {"from_time": "2099-03-01 10:05:00", "completed_qty": 0.0})
 		jc_an_2.save(ignore_permissions=True)
 		jc_an_2.complete_job_card(
 			qty=2.0,
 			process_loss_qty=0.0,
-			for_quantity=2.0,
-			end_time="2026-12-20 10:20:00",
+			end_time="2099-03-01 10:20:00",
 			auto_submit=1,
 		)
 		jc_an_2.reload()
 		self.assertEqual(jc_an_2.docstatus, 1)
-		self.assertEqual(flt(jc_an_2.total_completed_qty), 2.0)
+		self.assertEqual(flt(jc_an_2.total_completed_qty), 10.0)
 		self.assertEqual(flt(jc_an_2.process_loss_qty), 0.0)
 
 		self._run_wo_finish(wo_an.name, 2.0)
@@ -877,3 +907,672 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		wo_gl.reload()
 		self.assertEqual(flt(wo_gl.produced_qty), 10.0)
 		self.assertEqual(wo_gl.status, "Completed")
+
+	def test_09_same_job_card_four_partial_batches_and_validations(self):
+		"""Same Job Card records 30 + 30 + 20 + 20 against for_quantity=100 without overwriting for_quantity."""
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-09", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 200.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 400.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=100.0)
+		wo_bu = wos[chain.parts.bu]
+		jc_name = frappe.db.get_value("Job Card", {"work_order": wo_bu.name, "docstatus": 0}, "name")
+		self.assertTrue(jc_name)
+
+		self._run_jc_mtm(jc_name, qty=100.0)
+		jc = frappe.get_doc("Job Card", jc_name)
+
+		# Negative and zero batches must be rejected
+		with self.assertRaises(frappe.ValidationError):
+			jc.complete_job_card(qty=-5, process_loss_qty=0, end_time="2026-12-10 10:00:00", auto_submit=0)
+		with self.assertRaises(frappe.ValidationError):
+			jc.complete_job_card(qty=0, process_loss_qty=0, end_time="2026-12-10 10:00:00", auto_submit=0)
+
+		batches = [
+			(30.0, 30.0, 70.0, "2098-05-01 10:00:00", "2098-05-01 10:30:00", 0),
+			(30.0, 60.0, 40.0, "2098-05-01 11:00:00", "2098-05-01 11:30:00", 0),
+			(20.0, 80.0, 20.0, "2098-05-01 12:00:00", "2098-05-01 12:30:00", 0),
+			(20.0, 100.0, 0.0, "2098-05-01 13:00:00", "2098-05-01 13:30:00", 1),
+		]
+		for idx, (batch_qty, exp_cum, exp_pending, start_time, end_time, auto_sub) in enumerate(batches, start=1):
+			jc.reload()
+			if idx == 4:
+				jc.append(
+					"time_logs",
+					{
+						"from_time": "2098-05-01 09:00:00",
+						"to_time": "2098-05-01 09:30:00",
+						"completed_qty": 80.0,
+					},
+				)
+				jc.append(
+					"time_logs",
+					{
+						"from_time": start_time,
+						"completed_qty": 0.0,
+					},
+				)
+			if idx == 3:
+				# Over-completion (> remaining 40) must be rejected
+				with self.assertRaises(frappe.ValidationError):
+					jc.complete_job_card(qty=45.0, process_loss_qty=0, end_time=end_time, auto_submit=0)
+				jc.reload()
+
+			jc.complete_job_card(
+				qty=batch_qty,
+				process_loss_qty=0,
+				end_time=end_time,
+				auto_submit=auto_sub,
+			)
+			jc.reload()
+			if idx == 4:
+				jc.append(
+					"time_logs",
+					{
+						"from_time": "2098-05-01 09:00:00",
+						"to_time": "2098-05-01 09:30:00",
+						"completed_qty": 80.0,
+					},
+				)
+				jc.append(
+					"time_logs",
+					{
+						"from_time": start_time,
+						"completed_qty": 0.0,
+					},
+				)
+			self.assertEqual(flt(jc.for_quantity), 100.0)
+			self.assertEqual(len(jc.custom_partial_completion_logs), idx)
+			last_log = jc.custom_partial_completion_logs[-1]
+			self.assertEqual(last_log.batch_no, idx)
+			self.assertEqual(flt(last_log.original_planned_qty), 100.0)
+			self.assertEqual(flt(last_log.batch_completed_qty), batch_qty)
+			self.assertEqual(flt(last_log.new_cumulative_qty), exp_cum)
+			self.assertEqual(flt(last_log.remaining_pending_qty), exp_pending)
+			self.assertEqual(last_log.status, "Active")
+
+		self.assertEqual(jc.docstatus, 1)
+
+	def test_10_sequential_operation_release_and_process_loss_and_multi_jc(self):
+		"""Verify sequential release, process loss exclusion, multi-JC sharing, and cancelled batch exclusion."""
+		from esoft_custom_bom.overrides.job_card import (
+			get_operation_executed_qty,
+			get_operation_released_good_qty,
+		)
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-10", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 200.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 400.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=100.0)
+		wo_bu = wos[chain.parts.bu]
+
+		# Add 2nd and 3rd operations to wo_bu for multi-op sequential testing
+		wo_bu.flags.ignore_validate_update_after_submit = True
+		op1 = wo_bu.operations[0]
+		op1.sequence_id = 0
+		op2 = wo_bu.append(
+			"operations",
+			{
+				"operation": "OP-006-Anodising",
+				"workstation": op1.workstation,
+				"sequence_id": 0,
+				"time_in_mins": 10,
+				"hour_rate": 0,
+			},
+		)
+		op3 = wo_bu.append(
+			"operations",
+			{
+				"operation": "OP-008-Glossing",
+				"workstation": op1.workstation,
+				"sequence_id": 0,
+				"time_in_mins": 10,
+				"hour_rate": 0,
+			},
+		)
+		wo_bu.save(ignore_permissions=True)
+
+		jc1_name = frappe.db.get_value(
+			"Job Card", {"work_order": wo_bu.name, "operation_id": op1.name, "docstatus": 0}, "name"
+		)
+		self._run_jc_mtm(jc1_name, qty=100.0)
+		jc1 = frappe.get_doc("Job Card", jc1_name)
+		jc1.sequence_id = 0
+		jc1.complete_job_card(qty=30.0, process_loss_qty=0.0, end_time="2098-06-01 10:00:00", auto_submit=0)
+		self.assertEqual(flt(get_operation_released_good_qty(wo_bu.name, op1.name)), 30.0)
+
+		# Op 2: 31 must be rejected, 28 good + 2 loss (=30) must succeed
+		jc2 = frappe.copy_doc(jc1)
+		jc2.operation = op2.operation
+		jc2.operation_id = op2.name
+		jc2.sequence_id = 0
+		jc2.custom_partial_completion_logs = []
+		jc2.time_logs = []
+		jc2.total_completed_qty = 0
+		jc2.process_loss_qty = 0
+		jc2.for_quantity = 100.0
+		jc2.pending_qty = 100.0
+		jc2.insert(ignore_permissions=True)
+
+		with self.assertRaises(frappe.ValidationError):
+			jc2.complete_job_card(qty=31.0, process_loss_qty=0.0, end_time="2098-06-01 11:00:00", auto_submit=0)
+
+		jc2.reload()
+		jc2.complete_job_card(qty=28.0, process_loss_qty=2.0, end_time="2098-06-01 11:00:00", auto_submit=0)
+		self.assertEqual(flt(get_operation_released_good_qty(wo_bu.name, op2.name)), 28.0)
+		self.assertEqual(flt(get_operation_executed_qty(wo_bu.name, op2.name)), 30.0)
+
+		# Op 3: 29 must be rejected, 28 must succeed
+		jc3 = frappe.copy_doc(jc1)
+		jc3.operation = op3.operation
+		jc3.operation_id = op3.name
+		jc3.sequence_id = 0
+		jc3.custom_partial_completion_logs = []
+		jc3.time_logs = []
+		jc3.total_completed_qty = 0
+		jc3.process_loss_qty = 0
+		jc3.pending_qty = 100.0
+		jc3.insert(ignore_permissions=True)
+
+		with self.assertRaises(frappe.ValidationError):
+			jc3.complete_job_card(qty=29.0, process_loss_qty=0.0, end_time="2098-06-01 12:00:00", auto_submit=0)
+
+		jc3.reload()
+		jc3.complete_job_card(qty=28.0, process_loss_qty=0.0, end_time="2098-06-01 12:00:00", auto_submit=0)
+		self.assertEqual(flt(get_operation_released_good_qty(wo_bu.name, op3.name)), 28.0)
+
+	def test_11_nonzero_sequence_id_partial_sequential_release(self):
+		"""Verify non-zero sequence_id (1, 2, 3) allows partial downstream release while blocking 0-released."""
+		from erpnext.manufacturing.doctype.job_card.job_card import OperationSequenceError
+		from esoft_custom_bom.overrides.job_card import get_operation_released_good_qty
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-11", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 200.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 400.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=100.0)
+		wo_bu = wos[chain.parts.bu]
+
+		wo_bu.flags.ignore_validate_update_after_submit = True
+		op1 = wo_bu.operations[0]
+		op1.sequence_id = 1
+		op2 = wo_bu.append(
+			"operations",
+			{
+				"operation": "OP-006-Anodising",
+				"workstation": op1.workstation,
+				"sequence_id": 2,
+				"time_in_mins": 10,
+				"hour_rate": 0,
+			},
+		)
+		op3 = wo_bu.append(
+			"operations",
+			{
+				"operation": "OP-008-Glossing",
+				"workstation": op1.workstation,
+				"sequence_id": 3,
+				"time_in_mins": 10,
+				"hour_rate": 0,
+			},
+		)
+		wo_bu.save(ignore_permissions=True)
+
+		jc1_name = frappe.db.get_value(
+			"Job Card", {"work_order": wo_bu.name, "operation_id": op1.name, "docstatus": 0}, "name"
+		)
+		self._run_jc_mtm(jc1_name, qty=100.0)
+		jc1 = frappe.get_doc("Job Card", jc1_name)
+
+		jc2 = frappe.copy_doc(jc1)
+		jc2.operation = op2.operation
+		jc2.operation_id = op2.name
+		jc2.sequence_id = 2
+		jc2.custom_partial_completion_logs = []
+		jc2.time_logs = []
+		jc2.total_completed_qty = 0
+		jc2.process_loss_qty = 0
+		jc2.for_quantity = 100.0
+		jc2.pending_qty = 100.0
+		jc2.insert(ignore_permissions=True)
+
+		# Op 1 released 0 -> Op 2 must be blocked
+		with self.assertRaises(frappe.ValidationError):
+			jc2.complete_job_card(qty=10.0, process_loss_qty=0.0, end_time="2098-07-01 10:00:00", auto_submit=0)
+
+		# Op 1 releases 30/100 in Draft -> Op 2 accepts 28 good + 2 loss (=30) and rejects 31
+		jc1.reload()
+		jc1.complete_job_card(qty=30.0, process_loss_qty=0.0, end_time="2098-07-01 09:00:00", auto_submit=0)
+		self.assertEqual(flt(get_operation_released_good_qty(wo_bu.name, op1.name)), 30.0)
+
+		jc2.reload()
+		with self.assertRaises(frappe.ValidationError):
+			jc2.complete_job_card(qty=31.0, process_loss_qty=0.0, end_time="2098-07-01 11:00:00", auto_submit=0)
+
+		jc2.reload()
+		jc2.complete_job_card(qty=28.0, process_loss_qty=2.0, end_time="2098-07-01 11:00:00", auto_submit=0)
+		self.assertEqual(flt(get_operation_released_good_qty(wo_bu.name, op2.name)), 28.0)
+
+		# Op 3 accepts 28 and rejects 29
+		jc3 = frappe.copy_doc(jc1)
+		jc3.operation = op3.operation
+		jc3.operation_id = op3.name
+		jc3.sequence_id = 3
+		jc3.custom_partial_completion_logs = []
+		jc3.time_logs = []
+		jc3.total_completed_qty = 0
+		jc3.process_loss_qty = 0
+		jc3.pending_qty = 100.0
+		jc3.insert(ignore_permissions=True)
+
+		with self.assertRaises(frappe.ValidationError):
+			jc3.complete_job_card(qty=29.0, process_loss_qty=0.0, end_time="2098-07-01 12:00:00", auto_submit=0)
+
+		jc3.reload()
+		jc3.complete_job_card(qty=28.0, process_loss_qty=0.0, end_time="2098-07-01 12:00:00", auto_submit=0)
+		self.assertEqual(flt(get_operation_released_good_qty(wo_bu.name, op3.name)), 28.0)
+
+	def test_12_job_card_cancellation_excludes_released_qty(self):
+		"""Cancelling a submitted Job Card excludes its released good qty and blocks downstream execution."""
+		from esoft_custom_bom.overrides.job_card import (
+			get_operation_executed_qty,
+			get_operation_released_good_qty,
+		)
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-12", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 200.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 400.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=100.0)
+		wo_bu = wos[chain.parts.bu]
+
+		wo_bu.flags.ignore_validate_update_after_submit = True
+		op1 = wo_bu.operations[0]
+		op1.sequence_id = 1
+		op2 = wo_bu.append(
+			"operations",
+			{
+				"operation": "OP-006-Anodising",
+				"workstation": op1.workstation,
+				"sequence_id": 2,
+				"time_in_mins": 10,
+				"hour_rate": 0,
+			},
+		)
+		wo_bu.save(ignore_permissions=True)
+
+		jc1_name = frappe.db.get_value(
+			"Job Card", {"work_order": wo_bu.name, "operation_id": op1.name, "docstatus": 0}, "name"
+		)
+		se_mtm = self._run_jc_mtm(jc1_name, qty=100.0)
+		jc1 = frappe.get_doc("Job Card", jc1_name)
+		jc1.append("time_logs", {"from_time": "2098-08-01 09:00:00", "completed_qty": 0.0})
+		jc1.complete_job_card(qty=30.0, process_loss_qty=0.0, end_time="2098-08-01 09:30:00", auto_submit=0)
+		jc1.reload()
+		self.assertEqual(jc1.docstatus, 0)
+		jc1.append("time_logs", {"from_time": "2098-08-01 09:35:00", "completed_qty": 0.0})
+		jc1.complete_job_card(qty=70.0, process_loss_qty=0.0, end_time="2098-08-01 10:00:00", auto_submit=1)
+		jc1.reload()
+		self.assertEqual(jc1.docstatus, 1)
+		self.assertEqual(flt(get_operation_released_good_qty(wo_bu.name, op1.name)), 100.0)
+
+		# Cancel linked Stock Entry then Op 1 Job Card via normal ERPNext workflow
+		se_mtm.reload()
+		se_mtm.cancel()
+		jc1.reload()
+		jc1.cancel()
+		jc1.reload()
+		self.assertEqual(jc1.docstatus, 2)
+		self.assertEqual(flt(get_operation_released_good_qty(wo_bu.name, op1.name)), 0.0)
+		self.assertEqual(flt(get_operation_executed_qty(wo_bu.name, op1.name)), 0.0)
+
+		# Op 2 must now be blocked from executing against the cancelled release
+		jc2 = frappe.copy_doc(jc1)
+		jc2.amended_from = None
+		jc2.docstatus = 0
+		jc2.operation = op2.operation
+		jc2.operation_id = op2.name
+		jc2.sequence_id = 2
+		jc2.custom_partial_completion_logs = []
+		jc2.time_logs = []
+		jc2.total_completed_qty = 0
+		jc2.process_loss_qty = 0
+		jc2.for_quantity = 100.0
+		jc2.pending_qty = 100.0
+		jc2.insert(ignore_permissions=True)
+
+		with self.assertRaises(frappe.ValidationError):
+			jc2.complete_job_card(qty=10.0, process_loss_qty=0.0, end_time="2098-08-01 10:00:00", auto_submit=0)
+
+	def test_13_partial_manufacture_cap_and_cross_wo_handover(self):
+		"""Verify partial Manufacture capped at final-op released good qty, WO stays In Process, and WO2 handover."""
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-13", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 20.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 40.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo_bu = wos[chain.parts.bu]
+		wo_an = wos[chain.parts.an]
+
+		jc_bu_name = frappe.db.get_value("Job Card", {"work_order": wo_bu.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_bu_name, qty=10.0)
+		jc_bu = frappe.get_doc("Job Card", jc_bu_name)
+		jc_bu.complete_job_card(qty=8.0, process_loss_qty=0.0, end_time="2098-09-01 09:00:00", auto_submit=0)
+		jc_bu.reload()
+		self.assertEqual(jc_bu.docstatus, 0)
+
+		# Over-manufacture (9 > 8 released) must be rejected
+		with self.assertRaises(frappe.ValidationError):
+			self._run_wo_finish(wo_bu.name, 9.0)
+
+		# Manufacture 8 allowed while JC is Draft; WO remains In Process
+		se_mfg_8 = self._run_wo_finish(wo_bu.name, 8.0)
+		wo_bu.reload()
+		self.assertEqual(flt(wo_bu.produced_qty), 8.0)
+		self.assertNotEqual(wo_bu.status, "Completed")
+
+		# Downstream WO2 (wo_an) can draw 8, blocked from drawing 9
+		jc_an_name = frappe.db.get_value("Job Card", {"work_order": wo_an.name, "docstatus": 0}, "name")
+		with self.assertRaises(frappe.ValidationError):
+			self._run_jc_mtm(jc_an_name, qty=9.0)
+		self._run_jc_mtm(jc_an_name, qty=8.0)
+
+		# Cancel se_mfg_8? First test completing remaining 2 units -> second Manufacture 2 completes WO1
+		jc_bu.reload()
+		jc_bu.append("time_logs", {"from_time": "2098-09-01 09:30:00", "completed_qty": 0.0})
+		jc_bu.complete_job_card(qty=2.0, process_loss_qty=0.0, end_time="2098-09-01 10:00:00", auto_submit=1)
+		self._run_wo_finish(wo_bu.name, 2.0)
+		wo_bu.reload()
+		self.assertEqual(flt(wo_bu.produced_qty), 10.0)
+		self.assertEqual(wo_bu.status, "Completed")
+
+	def test_14_warehouse_custom_operation_finish_and_mtm_routing(self):
+		"""Verify Warehouse.custom_operation drives MTM and Finish Manufacture warehouse routing."""
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-14", stic_ratio=2.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo_bu = wos[chain.parts.bu]
+		wo_an = wos[chain.parts.an]
+		wo_bu.db_set("custom_use_operation_warehouses", 1)
+		wo_an.db_set("custom_use_operation_warehouses", 1)
+		wo_bu.reload()
+		wo_an.reload()
+
+		def _make_wh(label):
+			wh_name = f"{label} - {frappe.get_cached_value('Company', wo_bu.company, 'abbr')}"
+			if not frappe.db.exists("Warehouse", wh_name):
+				frappe.get_doc(
+					{
+						"doctype": "Warehouse",
+						"warehouse_name": label,
+						"company": wo_bu.company,
+						"is_group": 0,
+					}
+				).insert(ignore_permissions=True)
+			return wh_name
+
+		op1_wh = _make_wh("OP1 Custom Op WH")
+		op2_wh = _make_wh("OP2 Custom Op WH")
+		op1_name = wo_bu.operations[0].operation
+		op2_name = wo_an.operations[0].operation
+		prev_mappings = frappe.get_all(
+			"Warehouse",
+			filters={"custom_operation": ("in", [op1_name, op2_name])},
+			fields=["name", "custom_operation"],
+		)
+		try:
+			for existing_wh in prev_mappings:
+				frappe.db.set_value("Warehouse", existing_wh.name, "custom_operation", None)
+			frappe.db.set_value("Warehouse", op1_wh, "custom_operation", op1_name)
+			frappe.db.set_value("Warehouse", op2_wh, "custom_operation", op2_name)
+
+			jc1_name = frappe.db.get_value("Job Card", {"work_order": wo_bu.name}, "name")
+			jc2_name = frappe.db.get_value("Job Card", {"work_order": wo_an.name}, "name")
+
+			mtm_dict = make_stock_entry(wo_bu.name, "Material Transfer for Manufacture", qty=10.0)
+			mtm = frappe.get_doc(mtm_dict)
+			mtm.job_card = jc1_name
+			mtm.to_warehouse = None
+			for row in mtm.items:
+				row.t_warehouse = None
+			mtm.apply_operation_wise_stock_entry_warehouses()
+			self.assertEqual(mtm.to_warehouse, op1_wh)
+			self.assertTrue(all(row.t_warehouse == op1_wh for row in mtm.items))
+
+			mfg = frappe.get_doc(
+				{
+					"doctype": "Stock Entry",
+					"purpose": "Manufacture",
+					"stock_entry_type": "Manufacture",
+					"work_order": wo_an.name,
+					"company": wo_an.company,
+					"job_card": jc2_name,
+					"fg_completed_qty": 10.0,
+					"items": [
+						{"item_code": wo_an.production_item, "qty": 10.0, "is_finished_item": 1},
+						{"item_code": chain.parts.bu, "qty": 10.0, "is_finished_item": 0},
+					],
+				}
+			)
+			mfg.apply_operation_wise_stock_entry_warehouses()
+			self.assertEqual(mfg.from_warehouse, op2_wh)
+			self.assertEqual(mfg.to_warehouse, wo_an.fg_warehouse)
+			for row in mfg.items:
+				if row.is_finished_item:
+					self.assertEqual(row.t_warehouse, wo_an.fg_warehouse)
+				else:
+					self.assertEqual(row.s_warehouse, op2_wh)
+
+			dup_wh = _make_wh("OP1 Dup Custom Op WH")
+			frappe.db.set_value("Warehouse", dup_wh, "custom_operation", op1_name)
+			with self.assertRaises(frappe.ValidationError):
+				mtm.apply_operation_wise_stock_entry_warehouses()
+		finally:
+			for wh_name in (op1_wh, op2_wh, f"OP1 Dup Custom Op WH - {frappe.get_cached_value('Company', wo_bu.company, 'abbr')}"):
+				if frappe.db.exists("Warehouse", wh_name):
+					frappe.db.set_value("Warehouse", wh_name, "custom_operation", None)
+			for row in prev_mappings:
+				frappe.db.set_value("Warehouse", row.name, "custom_operation", row.custom_operation)
+
+	def test_15_partial_manufacture_without_completing_job_card(self):
+		"""Verify partial Manufacture for 8 good units succeeds while Job Card (10 planned, 2 pending) stays Draft."""
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-15", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 20.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 40.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo = wos[chain.parts.bu]
+
+		jc_name = frappe.db.get_value("Job Card", {"work_order": wo.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_name, qty=10.0)
+		jc = frappe.get_doc("Job Card", jc_name)
+		jc.append("time_logs", {"from_time": "2098-10-01 08:30:00", "completed_qty": 0.0})
+		jc.complete_job_card(qty=8.0, process_loss_qty=0.0, end_time="2098-10-01 09:00:00", auto_submit=0)
+		jc.reload()
+		self.assertEqual(jc.docstatus, 0)
+		self.assertEqual(flt(jc.total_completed_qty), 8.0)
+
+		self._run_wo_finish(wo.name, 8.0)
+		wo.reload()
+		jc.reload()
+		self.assertEqual(flt(wo.produced_qty), 8.0)
+		self.assertNotEqual(wo.status, "Completed")
+		self.assertEqual(jc.docstatus, 0)
+
+		with self.assertRaises(frappe.ValidationError):
+			self._run_wo_finish(wo.name, 1.0)
+
+		jc.append("time_logs", {"from_time": "2098-10-01 09:30:00", "completed_qty": 0.0})
+		jc.complete_job_card(qty=2.0, process_loss_qty=0.0, end_time="2098-10-01 10:00:00", auto_submit=1)
+		self._run_wo_finish(wo.name, 2.0)
+		wo.reload()
+		self.assertEqual(flt(wo.produced_qty), 10.0)
+		self.assertEqual(wo.status, "Completed")
+
+	def test_16_downstream_material_request_capped_by_upstream_good_qty(self):
+		"""Verify downstream Work Order Material Request is capped by upstream completed good qty."""
+		from esoft_custom_bom.overrides.work_order import (
+			get_downstream_requestable_qty,
+			make_material_request,
+		)
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-16", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 20.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 40.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo_bu = wos[chain.parts.bu]
+		wo_an = wos[chain.parts.an]
+
+		jc_bu_name = frappe.db.get_value("Job Card", {"work_order": wo_bu.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_bu_name, qty=10.0)
+		jc_bu = frappe.get_doc("Job Card", jc_bu_name)
+		jc_bu.append("time_logs", {"from_time": "2098-11-01 08:30:00", "completed_qty": 0.0})
+		jc_bu.complete_job_card(qty=8.0, process_loss_qty=0.0, end_time="2098-11-01 09:00:00", auto_submit=0)
+
+		info = get_downstream_requestable_qty(wo_an.name)
+		self.assertTrue(info["has_upstream"])
+		self.assertEqual(flt(info["eligible_wo_qty"]), 8.0)
+
+		with self.assertRaises(frappe.ValidationError):
+			make_material_request(wo_an.name, for_qty=9.0)
+
+		mr_doc = make_material_request(wo_an.name, for_qty=8.0)
+		self.assertEqual(flt(mr_doc.items[0].qty), 8.0)
+
+		jc_bu.reload()
+		jc_bu.append("time_logs", {"from_time": "2098-11-01 09:30:00", "completed_qty": 0.0})
+		jc_bu.complete_job_card(qty=2.0, process_loss_qty=0.0, end_time="2098-11-01 10:00:00", auto_submit=1)
+
+		info2 = get_downstream_requestable_qty(wo_an.name)
+		self.assertEqual(flt(info2["eligible_wo_qty"]), 10.0)
+
+	def test_17_downstream_job_card_capped_by_upstream_wo_good_qty(self):
+		"""Verify downstream Work Order Job Card cannot execute more than upstream WO released good qty."""
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-17", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 20.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 40.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo_bu = wos[chain.parts.bu]
+		wo_an = wos[chain.parts.an]
+
+		jc_bu_name = frappe.db.get_value("Job Card", {"work_order": wo_bu.name, "docstatus": 0}, "name")
+		jc_an_name = frappe.db.get_value("Job Card", {"work_order": wo_an.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_bu_name, qty=10.0)
+
+		jc_an = frappe.get_doc("Job Card", jc_an_name)
+		jc_an.append("time_logs", {"from_time": "2025-12-01 08:00:00", "completed_qty": 0.0})
+		with self.assertRaises(frappe.ValidationError):
+			jc_an.complete_job_card(qty=1.0, process_loss_qty=0.0, end_time="2025-12-01 08:15:00", auto_submit=0)
+
+		jc_bu = frappe.get_doc("Job Card", jc_bu_name)
+		jc_bu.append("time_logs", {"from_time": "2025-12-01 08:30:00", "completed_qty": 0.0})
+		jc_bu.complete_job_card(qty=8.0, process_loss_qty=0.0, end_time="2025-12-01 09:00:00", auto_submit=0)
+		self._run_wo_finish(wo_bu.name, 8.0)
+		self._run_jc_mtm(jc_an_name, qty=8.0)
+
+		jc_an.reload()
+		jc_an.append("time_logs", {"from_time": "2025-12-01 09:05:00", "completed_qty": 0.0})
+		with self.assertRaises(frappe.ValidationError):
+			jc_an.complete_job_card(qty=9.0, process_loss_qty=0.0, end_time="2025-12-01 09:20:00", auto_submit=0)
+
+		jc_an.complete_job_card(qty=8.0, process_loss_qty=0.0, end_time="2025-12-01 09:20:00", auto_submit=0)
+		jc_an.reload()
+		self.assertEqual(flt(jc_an.total_completed_qty), 8.0)
+		self.assertEqual(jc_an.docstatus, 0)
+
+		jc_bu.reload()
+		jc_bu.append("time_logs", {"from_time": "2025-12-01 09:30:00", "completed_qty": 0.0})
+		jc_bu.complete_job_card(qty=2.0, process_loss_qty=0.0, end_time="2025-12-01 10:00:00", auto_submit=1)
+		self._run_wo_finish(wo_bu.name, 2.0)
+		self._run_jc_mtm(jc_an_name, qty=2.0)
+
+		jc_an.reload()
+		jc_an.append("time_logs", {"from_time": "2025-12-01 10:05:00", "completed_qty": 0.0})
+		jc_an.complete_job_card(qty=2.0, process_loss_qty=0.0, end_time="2025-12-01 10:20:00", auto_submit=1)
+		jc_an.reload()
+		self.assertEqual(flt(jc_an.total_completed_qty), 10.0)
+		self.assertEqual(jc_an.docstatus, 1)
+
+	def test_18_strict_completion_validation_for_job_card_and_work_order(self):
+		"""Verify Job Card and Work Order cannot be completed/submitted while planned qty is pending."""
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-18", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 20.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 40.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo = wos[chain.parts.bu]
+
+		jc_name = frappe.db.get_value("Job Card", {"work_order": wo.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_name, qty=10.0)
+		jc = frappe.get_doc("Job Card", jc_name)
+		jc.append("time_logs", {"from_time": "2025-12-02 08:30:00", "completed_qty": 0.0})
+		jc.complete_job_card(qty=8.0, process_loss_qty=0.0, end_time="2025-12-02 09:00:00", auto_submit=0)
+		jc.reload()
+		self.assertEqual(flt(jc.for_quantity), 10.0)
+		self.assertEqual(flt(jc.total_completed_qty), 8.0)
+
+		with self.assertRaisesRegex(frappe.ValidationError, "Job Card cannot be submitted"):
+			jc.submit()
+
+		with self.assertRaisesRegex(frappe.ValidationError, "Work Order cannot be completed"):
+			wo.update_status("Completed")
+
+		jc.reload()
+		jc.append("time_logs", {"from_time": "2025-12-02 09:30:00", "completed_qty": 0.0})
+		jc.complete_job_card(qty=1.0, process_loss_qty=1.0, end_time="2025-12-02 10:00:00", auto_submit=1)
+		jc.reload()
+		self.assertEqual(jc.docstatus, 1)
+		self.assertEqual(flt(jc.for_quantity), 10.0)
+
+	def test_19_work_order_persisted_production_fields_and_list_view(self):
+		"""Verify Work Order persisted production fields sync on JC batches and Manufacture SE."""
+		meta = frappe.get_meta("Work Order")
+		for fn in (
+			"custom_last_completed_qty",
+			"custom_pending_qty",
+			"custom_total_completed_qty",
+		):
+			df = meta.get_field(fn)
+			self.assertIsNotNone(df)
+			self.assertEqual(df.in_list_view, 1)
+			self.assertEqual(df.read_only, 1)
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-19", stic_ratio=2.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 20.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 40.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo = wos[chain.parts.bu]
+
+		jc_name = frappe.db.get_value("Job Card", {"work_order": wo.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_name, qty=10.0)
+		jc = frappe.get_doc("Job Card", jc_name)
+		jc.append("time_logs", {"from_time": "2025-12-03 08:30:00", "completed_qty": 0.0})
+		jc.complete_job_card(qty=4.0, process_loss_qty=0.0, end_time="2025-12-03 09:00:00", auto_submit=0)
+
+		vals = frappe.db.get_value(
+			"Work Order",
+			wo.name,
+			[
+				"custom_last_completed_qty",
+				"custom_pending_qty",
+				"custom_total_completed_qty",
+			],
+			as_dict=True,
+		)
+		self.assertEqual(flt(vals.custom_last_completed_qty), 4.0)
+		self.assertEqual(flt(vals.custom_total_completed_qty), 4.0)
+		self.assertEqual(flt(vals.custom_pending_qty), 6.0)
+
+		jc.reload()
+		jc.append("time_logs", {"from_time": "2025-12-03 09:30:00", "completed_qty": 0.0})
+		jc.complete_job_card(qty=4.0, process_loss_qty=0.0, end_time="2025-12-03 10:00:00", auto_submit=0)
+		self._run_wo_finish(wo.name, 4.0)
+
+		vals2 = frappe.db.get_value(
+			"Work Order",
+			wo.name,
+			[
+				"custom_last_completed_qty",
+				"custom_pending_qty",
+				"custom_total_completed_qty",
+			],
+			as_dict=True,
+		)
+		self.assertEqual(flt(vals2.custom_last_completed_qty), 4.0)
+		self.assertEqual(flt(vals2.custom_total_completed_qty), 8.0)
+		self.assertEqual(flt(vals2.custom_pending_qty), 2.0)

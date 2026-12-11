@@ -176,24 +176,44 @@ def _complete_job_cards(work_order_name: str, qty: float):
 		start_dt = add_to_date("2026-12-10 08:00:00", hours=_JC_TIME_SEQ, as_string=True)
 		end_dt = add_to_date("2026-12-10 08:15:00", hours=_JC_TIME_SEQ, as_string=True)
 		jc = frappe.get_doc("Job Card", jc_name)
-		jc.append(
-			"time_logs",
-			{
-				"from_time": start_dt,
-				"to_time": end_dt,
-				"time_in_mins": 15,
-				"completed_qty": qty,
-				"employee": emp,
-			},
-		)
-		jc.save(ignore_permissions=True)
-		jc.submit()
+		if flt(qty) < flt(jc.for_quantity):
+			jc.append(
+				"time_logs",
+				{
+					"from_time": start_dt,
+					"completed_qty": 0.0,
+					"employee": emp,
+				},
+			)
+			jc.complete_job_card(qty=qty, process_loss_qty=0.0, end_time=end_dt, auto_submit=0)
+		else:
+			jc.append(
+				"time_logs",
+				{
+					"from_time": start_dt,
+					"to_time": end_dt,
+					"time_in_mins": 15,
+					"completed_qty": qty,
+					"employee": emp,
+				},
+			)
+			jc.save(ignore_permissions=True)
+			jc.submit()
 	return jc_names
 
 
 class TestOperationWarehouses(IntegrationTestCase):
 	def setUp(self):
 		super().setUp()
+		from esoft_custom_bom.manufacturing.setup import (
+			ensure_nci_activation_config,
+			ensure_nci_operation_mappings,
+			ensure_nci_warehouses,
+		)
+
+		ensure_nci_warehouses()
+		ensure_nci_operation_mappings()
+		ensure_nci_activation_config()
 		frappe.db.set_single_value("Manufacturing Settings", "custom_enable_operation_warehouses", 1)
 		frappe.db.set_single_value("Manufacturing Settings", "custom_enable_manual_wo_op_warehouses", 1)
 
@@ -337,6 +357,7 @@ class TestOperationWarehouses(IntegrationTestCase):
 			FROM `tabBOM` b
 			JOIN `tabItem` it ON it.name = b.item
 			WHERE b.company = %s AND b.docstatus = 1 AND b.is_active = 1
+			  AND b.name NOT LIKE 'BOM-TEST-%%'
 			ORDER BY b.name
 			""",
 			(NCI_COMPANY,),
@@ -918,6 +939,10 @@ class TestOperationWarehouses(IntegrationTestCase):
 			se_f2_fail.insert(ignore_permissions=True)
 
 		# Return 1 from WO-FGD1 WIP back to W - Glossing - NCI -> pool increases from 2 to 3!
+		# ERPNext v16.62.0 requires Work Order to be Completed or Closed before returning components.
+		from erpnext.manufacturing.doctype.work_order.work_order import close_work_order
+
+		close_work_order(wo_fgd1.name, "Closed")
 		se_ret = frappe.get_doc(
 			{
 				"doctype": "Stock Entry",
@@ -1654,8 +1679,8 @@ class TestOperationWarehouses(IntegrationTestCase):
 
 		# Downstream Emery WO can transfer 9, but transferring all 10 is blocked by upstream pool!
 		wo_em.submit()
-		se_em_fail = frappe.get_doc(make_stock_entry(wo_em.name, "Material Transfer for Manufacture", 10.0))
 		with self.assertRaises(frappe.ValidationError):
+			se_em_fail = frappe.get_doc(make_stock_entry(wo_em.name, "Material Transfer for Manufacture", 10.0))
 			se_em_fail.insert(ignore_permissions=True)
 
 		se_em_ok = frappe.get_doc(make_stock_entry(wo_em.name, "Material Transfer for Manufacture", 9.0))
@@ -1976,8 +2001,8 @@ class TestOperationWarehouses(IntegrationTestCase):
 		se_fg_2.insert(ignore_permissions=True)
 		se_fg_2.submit()
 		# Drawing 3 exceeds remaining 2 -> blocked; cancelling se_fg_2 restores pool to 4 -> drawing 3 succeeds!
-		se_fg_3_fail = frappe.get_doc(make_stock_entry(wo_fg_mix.name, "Material Transfer for Manufacture", 3.0))
 		with self.assertRaises(frappe.ValidationError):
+			se_fg_3_fail = frappe.get_doc(make_stock_entry(wo_fg_mix.name, "Material Transfer for Manufacture", 3.0))
 			se_fg_3_fail.insert(ignore_permissions=True)
 		se_fg_2.cancel()
 		se_fg_3_ok = frappe.get_doc(make_stock_entry(wo_fg_mix.name, "Material Transfer for Manufacture", 3.0))

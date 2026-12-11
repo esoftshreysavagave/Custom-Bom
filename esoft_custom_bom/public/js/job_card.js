@@ -136,7 +136,22 @@ frappe.ui.form.on("Job Card", {
 
 		const has_stock_entry = Boolean(frm.doc.__onload && frm.doc.__onload.has_stock_entry);
 
+		const batch_logs = frm.doc.custom_partial_completion_logs || [];
+		const next_batch_no = batch_logs.length + 1;
+		const active_good = batch_logs
+			.filter((r) => r.status === "Active")
+			.reduce((acc, r) => acc + flt(r.batch_completed_qty), 0);
+		const display_cum_good = batch_logs.length ? flt(active_good, prec) : already_completed;
+		const is_final_default =
+			!has_pending_sub_ops &&
+			flt(default_batch_qty + current_loss, prec) >= flt(remaining_pending, prec) &&
+			flt(remaining_pending, prec) > 0;
+
 		let fields = [
+			{
+				fieldtype: "HTML",
+				fieldname: "esoft_live_summary",
+			},
 			{
 				fieldtype: "Float",
 				label: __("Qty to Manufacture"),
@@ -144,6 +159,11 @@ frappe.ui.form.on("Job Card", {
 				reqd: 1,
 				read_only: has_stock_entry ? 1 : 0,
 				default: frm.doc.for_quantity,
+				description: __("Batch #{0} | Cumulative Good: {1} / {2}", [
+					next_batch_no,
+					display_cum_good,
+					flt(frm.doc.for_quantity, prec),
+				]),
 			},
 		];
 
@@ -183,9 +203,9 @@ frappe.ui.form.on("Job Card", {
 				fieldtype: "Check",
 				label: __("Submit Job Card Now (Move Batch to Next Process)"),
 				fieldname: "auto_submit",
-				default: has_pending_sub_ops ? 0 : 1,
+				default: is_final_default ? 1 : 0,
 				description: __(
-					"Submits this completed batch so Work Order / next operation can proceed, leaving uncompleted balance pending on the Work Order."
+					"Checked by default only when this batch completes the remaining quantity; partial batches stay Draft."
 				),
 			},
 			{
@@ -228,6 +248,9 @@ frappe.ui.form.on("Job Card", {
 				default: frappe.datetime.now_datetime(),
 			});
 		}
+
+		const active_logs = batch_logs.filter((r) => r.status === "Active");
+		const last_batch_qty = active_logs.length ? flt(active_logs[active_logs.length - 1].batch_completed_qty, prec) : 0;
 
 		frm.job_completion_dialog = frappe.prompt(
 			fields,
@@ -281,6 +304,99 @@ frappe.ui.form.on("Job Card", {
 			__("Complete Partial / Full Job"),
 			__("Update")
 		);
+
+		let upstream_info = null;
+		const update_live_summary = () => {
+			const dlg = frm.job_completion_dialog;
+			if (!dlg || !dlg.fields_dict?.esoft_live_summary) return;
+			const cur_batch = flt(dlg.get_value("completed_qty") || 0, prec);
+			const cur_loss = flt(dlg.get_value("process_loss_qty") || 0, prec);
+			const planned = flt(frm.doc.for_quantity, prec);
+			const proj_good = flt(display_cum_good + cur_batch, prec);
+			const total_loss = flt(current_loss + cur_loss, prec);
+			const proj_pending = Math.max(0, flt(planned - proj_good - total_loss, prec));
+
+			dlg.$wrapper.find(".modal-dialog").css({ "max-width": "900px", width: "95vw" });
+			dlg.$wrapper.find(".modal-body").css({ "max-height": "78vh", "overflow-y": "auto", padding: "12px 16px" });
+
+			let upstream_html = "";
+			if (upstream_info && upstream_info.has_upstream && upstream_info.upstream) {
+				const u = upstream_info.upstream;
+				upstream_html = `
+					<div class="col-md-6 mb-2">
+						<div class="border rounded p-2 h-100" style="background: var(--bg-color, #fff); font-size: 12px;">
+							<div class="font-weight-bold mb-1">${__("Previous Work Order")}</div>
+							<div class="row">
+								<div class="col-xs-6"><strong>${__("Prev WO")}:</strong> ${(u.prev_work_orders || []).join(", ") || "-"}</div>
+								<div class="col-xs-6"><strong>${__("Prev WO Planned")}:</strong> ${flt(u.prev_wo_planned_qty, prec)}</div>
+								<div class="col-xs-6"><strong>${__("Prev JC(s)")}:</strong> ${(u.prev_job_cards || []).join(", ") || "-"}</div>
+								<div class="col-xs-6"><strong>${__("Prev JC Planned")}:</strong> ${flt(u.prev_jc_planned_qty, prec)}</div>
+								<div class="col-xs-6 text-success"><strong>${__("Prev Good")}:</strong> ${flt(u.prev_good_qty, prec)}</div>
+								<div class="col-xs-6"><strong>${__("Prev Loss")}:</strong> ${flt(u.prev_process_loss, prec)}</div>
+								<div class="col-xs-6"><strong>${__("Prev Pending")}:</strong> ${flt(u.prev_pending_qty, prec)}</div>
+								<div class="col-xs-6 text-primary"><strong>${__("Available")}:</strong> ${flt(u.available_for_current_wo, prec)}</div>
+							</div>
+						</div>
+					</div>
+				`;
+			} else {
+				upstream_html = `
+					<div class="col-md-6 mb-2">
+						<div class="border rounded p-2 h-100 text-muted" style="background: var(--bg-color, #fff); font-size: 12px;">
+							<div class="font-weight-bold mb-1">${__("Previous Work Order")}</div>
+							<div>${__("Not linked to an upstream Work Order.")}</div>
+						</div>
+					</div>
+				`;
+			}
+
+			dlg.fields_dict.esoft_live_summary.$wrapper.html(`
+				<div class="row">
+					${upstream_html}
+					<div class="col-md-6 mb-2">
+						<div class="border rounded p-2 h-100" style="background: var(--bg-light-gray); font-size: 12px;">
+							<div class="font-weight-bold mb-1">${__("Current Job Card")} (${frm.doc.name || ""})</div>
+							<div class="row">
+								<div class="col-xs-6"><strong>${__("Planned")}:</strong> ${planned}</div>
+								<div class="col-xs-6"><strong>${__("Prev Good")}:</strong> ${display_cum_good}</div>
+								<div class="col-xs-6"><strong>${__("Process Loss")}:</strong> ${total_loss}</div>
+								<div class="col-xs-6"><strong>${__("Last Batch")}:</strong> ${last_batch_qty}</div>
+								<div class="col-xs-6"><strong>${__("Current Batch")}:</strong> ${cur_batch}</div>
+								<div class="col-xs-6 text-success"><strong>${__("Projected Good")}:</strong> ${proj_good}</div>
+								<div class="col-xs-6 text-warning"><strong>${__("Projected Pending")}:</strong> ${proj_pending}</div>
+							</div>
+						</div>
+					</div>
+				</div>
+			`);
+		};
+		update_live_summary();
+		if (frm.doc.name && frm.doc.work_order) {
+			frappe
+				.xcall("esoft_custom_bom.overrides.job_card.get_job_card_max_completable_qty", {
+					job_card: frm.doc.name,
+				})
+				.then((info) => {
+					upstream_info = info;
+					const dlg = frm.job_completion_dialog;
+					if (dlg && info && info.has_upstream && info.max_qty !== null && info.max_qty !== undefined) {
+						const capped = Math.min(flt(default_batch_qty, prec), flt(info.max_qty, prec));
+						if (capped !== flt(dlg.get_value("completed_qty"), prec)) {
+							dlg.set_value("completed_qty", capped);
+						}
+						if (capped < flt(remaining_pending, prec) && dlg.fields_dict?.auto_submit) {
+							dlg.set_value("auto_submit", 0);
+						}
+					}
+					update_live_summary();
+				});
+		}
+		["completed_qty", "process_loss_qty"].forEach((fn) => {
+			const f = frm.job_completion_dialog?.fields_dict?.[fn];
+			if (f && f.$input) {
+				f.$input.on("input change", update_live_summary);
+			}
+		});
 	},
 
 	make_stock_entry(frm) {

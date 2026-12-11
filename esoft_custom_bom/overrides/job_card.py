@@ -49,6 +49,91 @@ def get_operation_execution_totals(
 	return completed, loss, flt(completed + loss)
 
 
+def _get_job_card_batch_totals(
+	work_order: str,
+	operation_id: str | None,
+	*,
+	exclude_job_card: str | None = None,
+) -> tuple[float, float]:
+	"""
+	Return `(released_good_qty, executed_qty)` across all non-cancelled (`docstatus < 2`),
+	non-corrective Job Cards for `(work_order, operation_id)`.
+	Uses active `Job Card Partial Batch` rows when present, falling back to native
+	`total_completed_qty` / `process_loss_qty` for legacy Job Cards without batch rows.
+	"""
+	if not work_order or not operation_id:
+		return 0.0, 0.0
+
+	filters = {
+		"docstatus": ("<", 2),
+		"work_order": work_order,
+		"operation_id": operation_id,
+		"is_corrective_job_card": 0,
+	}
+	if exclude_job_card:
+		filters["name"] = ("!=", exclude_job_card)
+
+	jc_rows = frappe.get_all(
+		"Job Card",
+		fields=["name", "docstatus", "total_completed_qty", "process_loss_qty"],
+		filters=filters,
+	)
+	if not jc_rows:
+		return 0.0, 0.0
+
+	jc_names = [r.name for r in jc_rows]
+	batch_rows = (
+		frappe.get_all(
+			"Job Card Partial Batch",
+			fields=["parent", "batch_completed_qty", "process_loss_qty", "status"],
+			filters={"parent": ("in", jc_names), "parenttype": "Job Card"},
+		)
+		if frappe.db.table_exists("Job Card Partial Batch")
+		else []
+	)
+
+	batches_by_jc: dict[str, list] = {}
+	for b in batch_rows:
+		batches_by_jc.setdefault(b.parent, []).append(b)
+
+	released_good = 0.0
+	executed = 0.0
+	for jc in jc_rows:
+		if jc.name in batches_by_jc:
+			for b in batches_by_jc[jc.name]:
+				if b.status == "Active":
+					good = flt(b.batch_completed_qty)
+					loss = flt(b.process_loss_qty)
+					released_good += good
+					executed += good + loss
+		else:
+			good = flt(jc.total_completed_qty)
+			loss = flt(jc.process_loss_qty)
+			released_good += good
+			executed += good + loss
+
+	return flt(released_good), flt(executed)
+
+
+def get_operation_released_good_qty(work_order: str, operation_id: str | None) -> float:
+	"""Return cumulative good output released by `(work_order, operation_id)` (excludes process loss)."""
+	released_good, _executed = _get_job_card_batch_totals(work_order, operation_id)
+	return released_good
+
+
+def get_operation_executed_qty(
+	work_order: str,
+	operation_id: str | None,
+	*,
+	exclude_job_card: str | None = None,
+) -> float:
+	"""Return cumulative executed (`good + process_loss`) for `(work_order, operation_id)`."""
+	_released_good, executed = _get_job_card_batch_totals(
+		work_order, operation_id, exclude_job_card=exclude_job_card
+	)
+	return executed
+
+
 def get_open_job_card_transferred_qty(
 	work_order: str,
 	operation_id: str | None,
@@ -369,23 +454,63 @@ class CustomJobCard(JobCard):
 
 	@frappe.whitelist()
 	def complete_job_card(self, **kwargs):
-		"""Accept explicit `process_loss_qty` and keep v16.19 / v16.32 completion flows aligned."""
+		"""Accept explicit `process_loss_qty`, record server-authoritative partial batch logs, and keep v16.19 / v16.32 completion flows aligned."""
 		kwargs = frappe._dict(kwargs)
 		frappe.has_permission("Job Card", "write", doc=self, throw=True)
 
-		batch_completed = flt(kwargs.get("qty"))
-
-		if "process_loss_qty" in kwargs and kwargs.get("process_loss_qty") is not None:
-			loss_qty = flt(kwargs.get("process_loss_qty"))
-			if loss_qty < 0:
-				frappe.throw(_("Process Loss Qty cannot be negative."))
-			self.process_loss_qty = loss_qty
-		else:
-			loss_qty = flt(self.process_loss_qty)
+		if self.work_order:
+			frappe.db.sql("SELECT name FROM `tabWork Order` WHERE name = %s FOR UPDATE", (self.work_order,))
+		if self.name and not self.is_new():
+			frappe.db.sql("SELECT name FROM `tabJob Card` WHERE name = %s FOR UPDATE", (self.name,))
 
 		precision = self.precision("total_completed_qty") or 2
+		batch_completed = flt(kwargs.get("qty"), precision)
+		if batch_completed < 0:
+			frappe.throw(_("Completed Qty cannot be negative."))
+
+		original_process_loss = flt(self.process_loss_qty)
+		if "process_loss_qty" in kwargs and kwargs.get("process_loss_qty") is not None:
+			loss_qty = flt(kwargs.get("process_loss_qty"), precision)
+			if loss_qty < 0:
+				frappe.throw(_("Process Loss Qty cannot be negative."))
+		else:
+			loss_qty = original_process_loss
+
+		if flt(batch_completed + loss_qty, precision) <= 0:
+			frappe.throw(_("Completed Qty or Process Loss Qty must be greater than 0."))
+
 		original_total_completed = flt(self.total_completed_qty)
+		original_pending_qty = flt(self.pending_qty)
 		already_completed = flt(self._prepare_open_time_logs_for_completion(kwargs), precision)
+
+		existing_logs = self.get("custom_partial_completion_logs") or []
+		if existing_logs:
+			prev_good = flt(
+				sum(flt(r.batch_completed_qty, precision) for r in existing_logs if r.status == "Active"),
+				precision,
+			)
+			prev_loss = flt(
+				sum(flt(r.process_loss_qty, precision) for r in existing_logs if r.status == "Active"),
+				precision,
+			)
+		else:
+			prev_good = already_completed
+			prev_loss = 0.0
+
+		original_planned = flt(self.for_quantity, precision)
+		new_cum_good = flt(prev_good + batch_completed, precision)
+		new_cum_loss = flt(prev_loss + loss_qty, precision)
+		remaining_pending = flt(original_planned - new_cum_good - new_cum_loss, precision)
+
+		if remaining_pending < 0:
+			frappe.throw(
+				_(
+					"Cumulative Completed ({0}) + Process Loss ({1}) cannot exceed Qty to Manufacture ({2})."
+				).format(new_cum_good, new_cum_loss, original_planned)
+			)
+
+		self.validate_sequential_operation_release(pending_batch_executed=flt(batch_completed + loss_qty, precision))
+
 		planned_executed = flt(already_completed + batch_completed + loss_qty, precision)
 		self.total_completed_qty = already_completed
 		self.flags._partial_batch_completion_qty = planned_executed
@@ -406,15 +531,81 @@ class CustomJobCard(JobCard):
 					kwargs.for_quantity = cycle_for_qty
 					kwargs.pending_qty = flt(cycle_for_qty - batch_completed - loss_qty, precision)
 
-			return super().complete_job_card(**kwargs)
+			res = super().complete_job_card(**kwargs)
+
+			emp = self.employee[-1].employee if self.get("employee") else None
+			self.append(
+				"custom_partial_completion_logs",
+				{
+					"batch_no": len(existing_logs) + 1,
+					"original_planned_qty": original_planned,
+					"previous_cumulative_qty": prev_good,
+					"batch_completed_qty": batch_completed,
+					"process_loss_qty": loss_qty,
+					"new_cumulative_qty": new_cum_good,
+					"remaining_pending_qty": remaining_pending,
+					"employee": emp,
+					"completion_datetime": kwargs.get("end_time") or frappe.utils.now_datetime(),
+					"stock_entry": None,
+					"status": "Active",
+				},
+			)
+			if (
+				self.docstatus == 0
+				and kwargs.get("end_time")
+				and not kwargs.get("auto_submit")
+				and not self.flags.get("_skip_save_on_fake_complete")
+			):
+				self.save()
+			elif self.docstatus == 1:
+				self.flags.ignore_validate_update_after_submit = True
+				self.save()
+			if self.work_order:
+				from esoft_custom_bom.overrides.work_order import sync_work_order_production_fields
+
+				sync_work_order_production_fields(self.work_order)
+			return res
+
 		except Exception:
-			self.total_completed_qty = original_total_completed
 			raise
 		finally:
-			self.flags._partial_batch_completion_qty = None
+			self.flags.pop("_partial_batch_completion_qty", None)
+
+	def on_cancel(self):
+		if hasattr(super(), "on_cancel"):
+			super().on_cancel()
+		if self.work_order:
+			from esoft_custom_bom.overrides.work_order import sync_work_order_production_fields
+
+			sync_work_order_production_fields(self.work_order)
 
 	def before_validate(self):
 		if self.docstatus == 1:
+			if not self.is_corrective_job_card and flt(self.for_quantity) > 0:
+				precision = self.precision("total_completed_qty") or 2
+				logs = self.get("custom_partial_completion_logs") or []
+				native_accounted = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
+				tl_accounted = sum(
+					flt(r.completed_qty, precision) + flt(r.process_loss_qty, precision)
+					for r in (self.get("time_logs") or [])
+				)
+				pending_flag = flt(self.flags.get("_partial_batch_completion_qty"), precision)
+				if logs:
+					logs_accounted = sum(
+						flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+						for r in logs
+						if r.status == "Active"
+					)
+					accounted = max(logs_accounted + pending_flag, native_accounted, tl_accounted)
+				else:
+					accounted = max(native_accounted, tl_accounted, pending_flag)
+				if flt(accounted, precision) < flt(self.for_quantity, precision):
+					frappe.throw(
+						_(
+							"Job Card cannot be submitted. The full quantity is not yet completed. "
+							"Please complete the remaining quantity first."
+						)
+					)
 			self.adjust_for_quantity_for_partial_batch()
 		if hasattr(super(), "before_validate"):
 			super().before_validate()
@@ -424,11 +615,68 @@ class CustomJobCard(JobCard):
 			frappe.throw(_("Process Loss Qty cannot be negative."))
 		super().validate()
 		self.validate_operation_qty_within_work_order()
+		self.validate_sequential_operation_release()
 		self.validate_transferred_materials_for_work_order()
 
+	def on_submit(self):
+		if not self.is_corrective_job_card and flt(self.for_quantity) > 0:
+			precision = self.precision("total_completed_qty") or 2
+			logs = self.get("custom_partial_completion_logs") or []
+			native_accounted = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
+			tl_accounted = sum(
+				flt(r.completed_qty, precision) + flt(r.process_loss_qty, precision)
+				for r in (self.get("time_logs") or [])
+			)
+			if logs:
+				logs_accounted = sum(
+					flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+					for r in logs
+					if r.status == "Active"
+				)
+				accounted = max(logs_accounted, native_accounted, tl_accounted)
+			else:
+				accounted = max(native_accounted, tl_accounted)
+			if flt(accounted, precision) < flt(self.for_quantity, precision):
+				frappe.throw(
+					_(
+						"Job Card cannot be submitted. The full quantity is not yet completed. "
+						"Please complete the remaining quantity first."
+					)
+				)
+		super().on_submit()
+		if self.work_order:
+			from esoft_custom_bom.overrides.work_order import sync_work_order_production_fields
+
+			sync_work_order_production_fields(self.work_order)
+
 	def before_submit(self):
+		if not self.is_corrective_job_card and flt(self.for_quantity) > 0:
+			precision = self.precision("total_completed_qty") or 2
+			logs = self.get("custom_partial_completion_logs") or []
+			native_accounted = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
+			tl_accounted = sum(
+				flt(r.completed_qty, precision) + flt(r.process_loss_qty, precision)
+				for r in (self.get("time_logs") or [])
+			)
+			if logs:
+				logs_accounted = sum(
+					flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+					for r in logs
+					if r.status == "Active"
+				)
+				accounted = max(logs_accounted, native_accounted, tl_accounted)
+			else:
+				accounted = max(native_accounted, tl_accounted)
+			if flt(accounted, precision) < flt(self.for_quantity, precision):
+				frappe.throw(
+					_(
+						"Job Card cannot be submitted. The full quantity is not yet completed. "
+						"Please complete the remaining quantity first."
+					)
+				)
 		self.adjust_for_quantity_for_partial_batch()
 		self.validate_operation_qty_within_work_order()
+		self.validate_sequential_operation_release()
 		self.validate_transferred_materials_for_work_order()
 		if hasattr(super(), "before_submit"):
 			super().before_submit()
@@ -491,7 +739,11 @@ class CustomJobCard(JobCard):
 		adjust for_quantity to match the actual executed batch (completed_qty + process_loss_qty),
 		and scale Job Card Item `required_qty` so settled partial batches leave the balance pending
 		on the Work Order instead of triggering stale pending-transfer prompts.
+		Skip overwriting `for_quantity` when `custom_partial_completion_logs` tracks multi-batch
+		completions on the same Job Card.
 		"""
+		if len(self.get("custom_partial_completion_logs") or []) > 1:
+			return
 		precision = self.precision("total_completed_qty") or 2
 		completed = flt(self.total_completed_qty, precision)
 		loss = flt(self.process_loss_qty, precision)
@@ -570,19 +822,198 @@ class CustomJobCard(JobCard):
 				title=_("Work Order Quantity Exceeded"),
 			)
 
-		if flt(other_allocated + flt(self.for_quantity), precision) > flt(wo_qty, precision):
+		allocated_qty = flt(self.for_quantity)
+		if self.flags.get("_partial_batch_completion_qty") is not None and self.get("custom_partial_completion_logs"):
+			allocated_qty = flt(self.custom_partial_completion_logs[0].original_planned_qty) or allocated_qty
+
+		if flt(other_allocated + allocated_qty, precision) > flt(wo_qty, precision):
 			frappe.throw(
 				_(
 					"Total Job Card Qty ({0}) for operation {1} of Work Order {2} "
 					"cannot exceed Work Order quantity ({3})."
 				).format(
-					frappe.bold(flt(other_allocated + flt(self.for_quantity), precision)),
+					frappe.bold(flt(other_allocated + allocated_qty, precision)),
 					frappe.bold(self.operation),
 					frappe.bold(self.work_order),
 					frappe.bold(wo_qty),
 				),
 				title=_("Extra Job Card Quantity"),
 			)
+
+	def validate_sequential_operation_release(self, pending_batch_executed: float = 0.0):
+		"""
+		Ensure cumulative executed quantity (`good + process_loss`) on `Op_i` (`i > 1`)
+		does not exceed `released_good` from `Op_{i-1}` on the same Work Order.
+		"""
+		if not self.work_order or not self.operation_id or self.is_corrective_job_card:
+			return
+
+		self.validate_upstream_work_order_good_qty(pending_batch_executed=pending_batch_executed)
+
+		frappe.db.sql("SELECT name FROM `tabWork Order` WHERE name = %s FOR UPDATE", (self.work_order,))
+		wo = frappe.get_doc("Work Order", self.work_order)
+		ops = sorted(wo.get("operations") or [], key=lambda r: r.idx or 0)
+		pos = next((i for i, r in enumerate(ops) if r.name == self.operation_id), None)
+		if pos is None or pos == 0:
+			return
+
+		prev_op = ops[pos - 1]
+		released_good = get_operation_released_good_qty(self.work_order, prev_op.name)
+		other_executed = get_operation_executed_qty(
+			self.work_order, self.operation_id, exclude_job_card=self.name
+		)
+
+		precision = self.precision("total_completed_qty") or 2
+		logs = self.get("custom_partial_completion_logs") or []
+		if logs:
+			current_executed = sum(
+				flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+				for r in logs
+				if r.status == "Active"
+			)
+			if flt(pending_batch_executed, precision) > 0:
+				current_executed = flt(current_executed + flt(pending_batch_executed, precision), precision)
+		else:
+			native_executed = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
+			current_executed = max(native_executed, flt(pending_batch_executed, precision))
+
+		total_op_executed = flt(other_executed + current_executed, precision)
+		if total_op_executed > flt(released_good, precision):
+			frappe.throw(
+				_(
+					"Cannot execute {0} units for operation {1} of Work Order {2}. "
+					"Previous operation {3} has released only {4} good units."
+				).format(
+					frappe.bold(total_op_executed),
+					frappe.bold(self.operation),
+					frappe.bold(self.work_order),
+					frappe.bold(prev_op.operation),
+					frappe.bold(released_good),
+				),
+				title=_("Upstream Operation Release Exceeded"),
+			)
+
+	def validate_upstream_work_order_good_qty(self, pending_batch_executed: float = 0.0):
+		"""Ensure downstream Work Order Job Card execution does not exceed upstream WO released good qty."""
+		if not self.work_order or not self.operation_id or self.is_corrective_job_card:
+			return
+
+		precision = self.precision("total_completed_qty") or 2
+		other_executed = get_operation_executed_qty(
+			self.work_order, self.operation_id, exclude_job_card=self.name
+		)
+		logs = self.get("custom_partial_completion_logs") or []
+		if logs:
+			current_executed = sum(
+				flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+				for r in logs
+				if r.status == "Active"
+			)
+			if flt(pending_batch_executed, precision) > 0:
+				current_executed = flt(current_executed + flt(pending_batch_executed, precision), precision)
+		else:
+			native_executed = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
+			current_executed = max(native_executed, flt(pending_batch_executed, precision))
+
+		total_op_executed = flt(other_executed + current_executed, precision)
+		if total_op_executed <= 0:
+			return
+
+		wo = frappe.get_cached_doc("Work Order", self.work_order)
+		if flt(wo.qty) <= 0:
+			return
+
+		for req in wo.get("required_items") or []:
+			up_filters = {
+				"docstatus": 1,
+				"status": ("not in", ["Stopped", "Closed"]),
+				"production_item": req.item_code,
+				"name": ("!=", wo.name),
+			}
+			if wo.production_plan:
+				up_filters["production_plan"] = wo.production_plan
+			else:
+				up_filters["company"] = wo.company
+
+			up_wos = frappe.get_all("Work Order", filters=up_filters, fields=["name", "produced_qty"])
+			if not up_wos:
+				continue
+
+			total_upstream_good = 0.0
+			for up_wo in up_wos:
+				ops = frappe.get_all(
+					"Work Order Operation",
+					filters={"parent": up_wo.name},
+					fields=["name"],
+					order_by="idx desc",
+					limit=1,
+				)
+				if ops:
+					total_upstream_good += flt(get_operation_released_good_qty(up_wo.name, ops[0].name), precision)
+				else:
+					total_upstream_good += flt(up_wo.produced_qty, precision)
+
+			other_consumed = 0.0
+			if wo.production_plan:
+				other_rows = frappe.db.sql(
+					"""
+					SELECT woi.transferred_qty, woi.required_qty, wo.qty, wo.produced_qty
+					FROM `tabWork Order Item` woi
+					INNER JOIN `tabWork Order` wo ON wo.name = woi.parent
+					WHERE wo.docstatus = 1
+					  AND wo.status NOT IN ('Stopped', 'Closed')
+					  AND wo.production_plan = %s
+					  AND wo.name != %s
+					  AND woi.item_code = %s
+					""",
+					(wo.production_plan, wo.name, req.item_code),
+					as_dict=True,
+				)
+				for orow in other_rows:
+					ratio = flt(orow.required_qty) / flt(orow.qty) if flt(orow.qty) > 0 else 0.0
+					other_consumed += max(
+						flt(orow.transferred_qty, precision),
+						flt(flt(orow.produced_qty) * ratio, precision),
+					)
+
+			available_item_qty = max(0.0, flt(total_upstream_good - other_consumed, precision))
+			per_wo_unit = flt(req.required_qty) / flt(wo.qty)
+			eligible_wo_qty = flt(available_item_qty / per_wo_unit, precision) if per_wo_unit > 0 else 0.0
+
+			if total_op_executed > flt(eligible_wo_qty, precision):
+				frappe.throw(
+					_(
+						"Cannot execute {0} units for operation {1} of Work Order {2}. "
+						"Upstream Work Order(s) have released only {3} eligible units for item {4}."
+					).format(
+						frappe.bold(total_op_executed),
+						frappe.bold(self.operation),
+						frappe.bold(self.work_order),
+						frappe.bold(eligible_wo_qty),
+						frappe.bold(req.item_code),
+					),
+					title=_("Upstream Work Order Output Exceeded"),
+				)
+
+	def validate_sequence_id(self):
+		"""
+		Allow downstream partial processing on Work Orders with non-zero `sequence_id`
+		when all preceding operations have released good output (> 0) via Draft or Submitted
+		Job Cards, while preserving native `OperationSequenceError` when any preceding
+		operation has released 0 good units.
+		"""
+		if self.is_new() or self.is_corrective_job_card or not (self.work_order and self.sequence_id):
+			return super().validate_sequence_id()
+
+		previous_operations = self.get_previous_operations() if hasattr(self, "get_previous_operations") else []
+		if not previous_operations:
+			return super().validate_sequence_id()
+
+		for row in previous_operations:
+			if flt(get_operation_released_good_qty(self.work_order, row.name)) <= 0:
+				return super().validate_sequence_id()
+
+		self.validate_sequential_operation_release()
 
 	def validate_transferred_materials_for_work_order(self, effective_batch_override: float | None = None):
 		"""
@@ -880,3 +1311,143 @@ def make_stock_entry(source_name: str, target_doc=None, qty: float | None = None
 def make_stock_entry_for_partial_qty(source_name: str, qty: float):
 	"""Explicit endpoint used by Desk Batch Transfer dialog."""
 	return make_stock_entry(source_name=source_name, qty=qty)
+
+
+
+@frappe.whitelist()
+def get_job_card_max_completable_qty(job_card: str) -> dict:
+	"""Return max completable qty for a Job Card capped by upstream Work Order released good qty."""
+	jc = frappe.get_cached_doc("Job Card", job_card)
+	if not jc.work_order or not jc.operation_id:
+		return {"has_upstream": False, "max_qty": None}
+
+	wo = frappe.get_cached_doc("Work Order", jc.work_order)
+	if flt(wo.qty) <= 0:
+		return {"has_upstream": False, "max_qty": None}
+
+	precision = jc.precision("total_completed_qty") or 2
+	other_executed = get_operation_executed_qty(jc.work_order, jc.operation_id, exclude_job_card=jc.name)
+	logs = jc.get("custom_partial_completion_logs") or []
+	if logs:
+		current_executed = sum(
+			flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+			for r in logs
+			if r.status == "Active"
+		)
+	else:
+		current_executed = flt(jc.total_completed_qty, precision) + flt(jc.process_loss_qty, precision)
+
+	eligible_wo_qty = None
+	upstream_details = {
+		"prev_work_orders": [],
+		"prev_wo_planned_qty": 0.0,
+		"prev_job_cards": [],
+		"prev_jc_planned_qty": 0.0,
+		"prev_good_qty": 0.0,
+		"prev_process_loss": 0.0,
+		"prev_pending_qty": 0.0,
+	}
+	for req in wo.get("required_items") or []:
+		up_filters = {
+			"docstatus": 1,
+			"status": ("not in", ["Stopped", "Closed"]),
+			"production_item": req.item_code,
+			"name": ("!=", wo.name),
+		}
+		if wo.production_plan:
+			up_filters["production_plan"] = wo.production_plan
+		else:
+			up_filters["company"] = wo.company
+
+		up_wos = frappe.get_all("Work Order", filters=up_filters, fields=["name", "qty", "produced_qty"])
+		if not up_wos:
+			continue
+
+		total_upstream_good = 0.0
+		for up_wo in up_wos:
+			if up_wo.name not in upstream_details["prev_work_orders"]:
+				upstream_details["prev_work_orders"].append(up_wo.name)
+				upstream_details["prev_wo_planned_qty"] = flt(
+					upstream_details["prev_wo_planned_qty"] + flt(up_wo.qty, precision), precision
+				)
+				up_jcs = frappe.get_all(
+					"Job Card",
+					filters={"work_order": up_wo.name, "docstatus": ("!=", 2)},
+					fields=["name", "for_quantity", "total_completed_qty", "process_loss_qty"],
+				)
+				for ujc in up_jcs:
+					upstream_details["prev_job_cards"].append(ujc.name)
+					upstream_details["prev_jc_planned_qty"] = flt(
+						upstream_details["prev_jc_planned_qty"] + flt(ujc.for_quantity, precision), precision
+					)
+					good_u, exec_u = _get_job_card_batch_totals(up_wo.name, None) if False else (0.0, 0.0)
+					# Use batch logs if present, else native fields
+					logs_u = frappe.get_all(
+						"Job Card Partial Batch",
+						filters={"parent": ujc.name, "parenttype": "Job Card", "status": "Active"},
+						fields=["batch_completed_qty", "process_loss_qty"],
+					)
+					if logs_u:
+						g_u = sum(flt(r.batch_completed_qty, precision) for r in logs_u)
+						l_u = sum(flt(r.process_loss_qty, precision) for r in logs_u)
+					else:
+						g_u = flt(ujc.total_completed_qty, precision)
+						l_u = flt(ujc.process_loss_qty, precision)
+					upstream_details["prev_good_qty"] = flt(upstream_details["prev_good_qty"] + g_u, precision)
+					upstream_details["prev_process_loss"] = flt(upstream_details["prev_process_loss"] + l_u, precision)
+
+			ops = frappe.get_all(
+				"Work Order Operation",
+				filters={"parent": up_wo.name},
+				fields=["name"],
+				order_by="idx desc",
+				limit=1,
+			)
+			if ops:
+				total_upstream_good += flt(get_operation_released_good_qty(up_wo.name, ops[0].name), precision)
+			else:
+				total_upstream_good += flt(up_wo.produced_qty, precision)
+
+		other_consumed = 0.0
+		if wo.production_plan:
+			other_rows = frappe.db.sql(
+				"""
+				SELECT woi.transferred_qty, woi.required_qty, wo.qty, wo.produced_qty
+				FROM `tabWork Order Item` woi
+				INNER JOIN `tabWork Order` wo ON wo.name = woi.parent
+				WHERE wo.docstatus = 1
+				  AND wo.status NOT IN ('Stopped', 'Closed')
+				  AND wo.production_plan = %s
+				  AND wo.name != %s
+				  AND woi.item_code = %s
+				""",
+				(wo.production_plan, wo.name, req.item_code),
+				as_dict=True,
+			)
+			for orow in other_rows:
+				ratio = flt(orow.required_qty) / flt(orow.qty) if flt(orow.qty) > 0 else 0.0
+				other_consumed += max(
+					flt(orow.transferred_qty, precision),
+					flt(flt(orow.produced_qty) * ratio, precision),
+				)
+
+		available_item_qty = max(0.0, flt(total_upstream_good - other_consumed, precision))
+		per_wo_unit = flt(req.required_qty) / flt(wo.qty)
+		wo_equiv = flt(available_item_qty / per_wo_unit, precision) if per_wo_unit > 0 else 0.0
+		eligible_wo_qty = wo_equiv if eligible_wo_qty is None else min(eligible_wo_qty, wo_equiv)
+
+	if eligible_wo_qty is None:
+		return {"has_upstream": False, "max_qty": None}
+
+	remaining_upstream = max(0.0, flt(eligible_wo_qty - other_executed - current_executed, precision))
+	upstream_details["prev_pending_qty"] = max(
+		0.0,
+		flt(
+			upstream_details["prev_jc_planned_qty"]
+			- upstream_details["prev_good_qty"]
+			- upstream_details["prev_process_loss"],
+			precision,
+		),
+	)
+	upstream_details["available_for_current_wo"] = remaining_upstream
+	return {"has_upstream": True, "max_qty": remaining_upstream, "upstream": upstream_details}
