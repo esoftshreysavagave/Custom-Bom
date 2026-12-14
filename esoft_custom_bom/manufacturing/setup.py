@@ -157,6 +157,7 @@ CUSTOM_FIELDS = {
 			"fieldtype": "Link",
 			"options": "Operation",
 			"insert_after": "warehouse_type",
+			"ignore_user_permissions": 1,
 			"description": "Operation mapped to this warehouse for automatic manufacturing routing.",
 		},
 	],

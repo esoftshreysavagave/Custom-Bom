@@ -205,7 +205,7 @@ frappe.ui.form.on("Job Card", {
 				fieldname: "auto_submit",
 				default: is_final_default ? 1 : 0,
 				description: __(
-					"Checked by default only when this batch completes the remaining quantity; partial batches stay Draft."
+					"Available only when this batch completes the remaining quantity; partial batches stay Work In Progress / On Hold."
 				),
 			},
 			{
@@ -315,6 +315,18 @@ frappe.ui.form.on("Job Card", {
 			const proj_good = flt(display_cum_good + cur_batch, prec);
 			const total_loss = flt(current_loss + cur_loss, prec);
 			const proj_pending = Math.max(0, flt(planned - proj_good - total_loss, prec));
+
+			const auto_submit_field = dlg.fields_dict?.auto_submit;
+			if (auto_submit_field) {
+				const is_partial = proj_pending > 0;
+				auto_submit_field.df.read_only = is_partial ? 1 : 0;
+				if (is_partial && cint(dlg.get_value("auto_submit"))) {
+					dlg.set_value("auto_submit", 0);
+				}
+				if (auto_submit_field.$input) {
+					auto_submit_field.$input.prop("disabled", is_partial);
+				}
+			}
 
 			dlg.$wrapper.find(".modal-dialog").css({ "max-width": "900px", width: "95vw" });
 			dlg.$wrapper.find(".modal-body").css({ "max-height": "78vh", "overflow-y": "auto", padding: "12px 16px" });

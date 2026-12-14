@@ -514,6 +514,7 @@ class CustomJobCard(JobCard):
 		planned_executed = flt(already_completed + batch_completed + loss_qty, precision)
 		self.total_completed_qty = already_completed
 		self.flags._partial_batch_completion_qty = planned_executed
+		partial_auto_submit_deferred = False
 		try:
 			if hasattr(self, "validate_completion_qty_split"):
 				# ERPNext v16.32.3+ expects cycle-scoped `for_quantity` and explicit `pending_qty`.
@@ -530,6 +531,10 @@ class CustomJobCard(JobCard):
 					cycle_for_qty = max(0.0, flt(total_target - already_completed, precision))
 					kwargs.for_quantity = cycle_for_qty
 					kwargs.pending_qty = flt(cycle_for_qty - batch_completed - loss_qty, precision)
+
+			if not self.is_corrective_job_card and remaining_pending > 0 and cint(kwargs.get("auto_submit")):
+				kwargs.auto_submit = 0
+				partial_auto_submit_deferred = True
 
 			res = super().complete_job_card(**kwargs)
 
@@ -550,6 +555,14 @@ class CustomJobCard(JobCard):
 					"status": "Active",
 				},
 			)
+			if partial_auto_submit_deferred:
+				frappe.msgprint(
+					_(
+						"Partial batch recorded ({0} pending). Job Card status remains {1} until the full quantity is completed."
+					).format(remaining_pending, self.status or _("Work In Progress")),
+					indicator="orange",
+					alert=True,
+				)
 			if (
 				self.docstatus == 0
 				and kwargs.get("end_time")
@@ -578,6 +591,39 @@ class CustomJobCard(JobCard):
 			from esoft_custom_bom.overrides.work_order import sync_work_order_production_fields
 
 			sync_work_order_production_fields(self.work_order)
+
+	def _get_accounted_qty(self, include_pending_flag=False):
+		precision = self.precision("total_completed_qty") or 2
+		logs = self.get("custom_partial_completion_logs") or []
+		native_accounted = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
+		tl_accounted = sum(
+			flt(r.completed_qty, precision) + flt(r.process_loss_qty, precision)
+			for r in (self.get("time_logs") or [])
+		)
+		pending_flag = flt(self.flags.get("_partial_batch_completion_qty"), precision) if include_pending_flag else 0.0
+		if logs:
+			logs_accounted = sum(
+				flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+				for r in logs
+				if r.status == "Active"
+			)
+			return flt(max(logs_accounted + pending_flag, native_accounted, tl_accounted), precision)
+		return flt(max(native_accounted, tl_accounted, pending_flag), precision)
+
+	def set_status(self, update_status=False):
+		super().set_status(update_status=False)
+		if self.docstatus < 2 and not self.is_corrective_job_card and flt(self.for_quantity) > 0:
+			precision = self.precision("total_completed_qty") or 2
+			accounted = self._get_accounted_qty(include_pending_flag=False)
+			if flt(accounted, precision) < flt(self.for_quantity, precision):
+				if self.is_paused:
+					self.status = "On Hold"
+				elif self.get("time_logs") or self.get("custom_partial_completion_logs") or accounted > 0:
+					self.status = "Work In Progress"
+				elif self.status == "Completed":
+					self.status = "Open"
+		if update_status:
+			self.db_set("status", self.status)
 
 	def before_validate(self):
 		if self.docstatus == 1:

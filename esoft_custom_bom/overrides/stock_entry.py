@@ -72,6 +72,18 @@ class CustomStockEntry(StockEntry):
 			else None
 		)
 		if not op_wh:
+			warned_ops = self.flags.setdefault("_warned_missing_op_wh", set())
+			if cur_op.operation not in warned_ops:
+				warned_ops.add(cur_op.operation)
+				frappe.msgprint(
+					_(
+						"No warehouse is configured for Operation {0} (Company {1}). "
+						"Please configure a Warehouse with Custom Operation or set the Operation Warehouse on the Operation master. "
+						"Continuing with default Work Order warehouses."
+					).format(frappe.bold(cur_op.operation), frappe.bold(wo.company)),
+					title=_("Operation Warehouse Not Configured"),
+					indicator="orange",
+				)
 			return
 
 		wh_info = frappe.db.get_value("Warehouse", op_wh, ["company", "disabled"], as_dict=True)
@@ -132,10 +144,14 @@ class CustomStockEntry(StockEntry):
 						),
 						title=_("Upstream Output Limit Exceeded"),
 					)
+		prev_msg_count = len(getattr(frappe.local, "message_log", []))
 		try:
 			super().validate_work_order()
 		except OperationsNotCompleteError:
 			if self.purpose == "Manufacture" and self.work_order and not cint(self.get("is_return")):
+				# frappe.throw() appends to message_log before raising; clear the swallowed popup
+				if hasattr(frappe.local, "message_log"):
+					del frappe.local.message_log[prev_msg_count:]
 				validate_global_work_order_manufacture_cap(self)
 			else:
 				raise
