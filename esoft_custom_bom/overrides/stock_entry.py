@@ -58,19 +58,44 @@ class CustomStockEntry(StockEntry):
 			},
 			pluck="name",
 		)
-		if len(wh_matches) > 1:
-			frappe.throw(
-				_("Multiple active Warehouses are mapped to Operation {0} for company {1}: {2}.").format(
-					frappe.bold(cur_op.operation),
-					frappe.bold(wo.company),
-					", ".join(wh_matches),
-				)
+		op_wh = None
+		if len(wh_matches) == 1:
+			op_wh = wh_matches[0]
+		elif len(wh_matches) > 1:
+			# Allow the same Operation across multiple warehouses (e.g. Charak HA vs Charak NS).
+			# Prefer explicit Operation default, then Work Order / Stock Entry warehouses.
+			default_op_wh = frappe.get_cached_value(
+				"Operation", cur_op.operation, "custom_operation_warehouse"
 			)
-		op_wh = wh_matches[0] if wh_matches else (
-			frappe.get_cached_value("Operation", cur_op.operation, "custom_operation_warehouse")
-			if cint(wo.get("custom_use_operation_warehouses"))
-			else None
-		)
+			for candidate in (
+				default_op_wh if cint(wo.get("custom_use_operation_warehouses")) else None,
+				wo.fg_warehouse,
+				wo.wip_warehouse,
+				self.to_warehouse if self.purpose == "Material Transfer for Manufacture" else self.from_warehouse,
+				default_op_wh,
+			):
+				if candidate and candidate in wh_matches:
+					op_wh = candidate
+					break
+			if not op_wh:
+				warned_ops = self.flags.setdefault("_warned_multi_op_wh", set())
+				if cur_op.operation not in warned_ops:
+					warned_ops.add(cur_op.operation)
+					frappe.msgprint(
+						_(
+							"Multiple active Warehouses are mapped to Operation {0} for company {1}: {2}. "
+							"Please select the appropriate warehouse manually. Continuing with default Work Order warehouses."
+						).format(
+							frappe.bold(cur_op.operation),
+							frappe.bold(wo.company),
+							", ".join(wh_matches),
+						),
+						title=_("Multiple Operation Warehouses Found"),
+						indicator="orange",
+					)
+				return
+		elif cint(wo.get("custom_use_operation_warehouses")):
+			op_wh = frappe.get_cached_value("Operation", cur_op.operation, "custom_operation_warehouse")
 		if not op_wh:
 			warned_ops = self.flags.setdefault("_warned_missing_op_wh", set())
 			if cur_op.operation not in warned_ops:

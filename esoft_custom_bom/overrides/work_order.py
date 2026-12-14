@@ -376,6 +376,11 @@ def make_material_request(
 		)
 		if len(wh_matches) == 1:
 			target_wh = wh_matches[0]
+		elif len(wh_matches) > 1:
+			for candidate in (wo.fg_warehouse, wo.wip_warehouse):
+				if candidate and candidate in wh_matches:
+					target_wh = candidate
+					break
 
 	from_whs = set()
 	for row in doc.get("items") or []:
