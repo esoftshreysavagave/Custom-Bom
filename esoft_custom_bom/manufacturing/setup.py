@@ -102,6 +102,16 @@ CUSTOM_FIELDS = {
 			"no_copy": 1,
 			"insert_after": "custom_pending_qty",
 		},
+		{
+			"fieldname": "custom_total_process_loss_qty",
+			"label": "Total Process Loss Qty",
+			"fieldtype": "Float",
+			"default": "0",
+			"read_only": 1,
+			"in_list_view": 1,
+			"no_copy": 1,
+			"insert_after": "custom_total_completed_qty",
+		},
 	],
 	"Manufacturing Settings": [
 		{
@@ -148,6 +158,16 @@ CUSTOM_FIELDS = {
 			"no_copy": 1,
 			"allow_on_submit": 1,
 			"description": "Persistent batch-level audit history for partial Job Card completions.",
+		},
+		{
+			"fieldname": "custom_total_process_loss_qty",
+			"label": "Total Process Loss Qty",
+			"fieldtype": "Float",
+			"default": "0",
+			"read_only": 1,
+			"in_list_view": 1,
+			"no_copy": 1,
+			"insert_after": "process_loss_qty",
 		},
 	],
 	"Warehouse": [

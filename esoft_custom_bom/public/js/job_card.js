@@ -194,10 +194,15 @@ frappe.ui.form.on("Job Card", {
 			},
 			{
 				fieldtype: "Float",
-				label: __("Process Loss Quantity"),
+				label: current_loss > 0 ? __("Process Loss Quantity (This Batch)") : __("Process Loss Quantity"),
 				fieldname: "process_loss_qty",
-				default: current_loss,
-				description: __("Enter only genuine scrap/loss for this batch."),
+				default: 0,
+				description:
+					current_loss > 0
+						? __("Enter only additional scrap/loss for this batch ({0} already recorded).", [
+								current_loss,
+						  ])
+						: __("Enter only genuine scrap/loss for this batch."),
 			},
 			{
 				fieldtype: "Check",
@@ -252,6 +257,24 @@ frappe.ui.form.on("Job Card", {
 		const active_logs = batch_logs.filter((r) => r.status === "Active");
 		const last_batch_qty = active_logs.length ? flt(active_logs[active_logs.length - 1].batch_completed_qty, prec) : 0;
 
+		let upstream_info = null;
+		const is_upstream_finished = (planned_qty) => {
+			if (
+				!upstream_info ||
+				!upstream_info.has_upstream ||
+				!upstream_info.upstream
+			) {
+				return { done: false, effective_planned: planned_qty };
+			}
+			const u = upstream_info.upstream;
+			const prev_pending = flt(u.prev_pending_qty, prec);
+			const prev_good = flt(u.prev_good_qty, prec);
+			if (prev_pending <= 0 && prev_good > 0) {
+				return { done: true, effective_planned: Math.min(planned_qty, prev_good) };
+			}
+			return { done: false, effective_planned: planned_qty };
+		};
+
 		frm.job_completion_dialog = frappe.prompt(
 			fields,
 			(data) => {
@@ -260,21 +283,32 @@ frappe.ui.form.on("Job Card", {
 				if (batch_completed < 0 || batch_loss < 0) {
 					frappe.throw(__("Completed Quantity and Process Loss Quantity cannot be negative."));
 				}
-				if (batch_completed + batch_loss <= 0) {
+				const target_qty = flt(data.for_quantity);
+				const up_state = is_upstream_finished(target_qty);
+				const allow_zero_close =
+					Boolean(data.auto_submit) &&
+					up_state.done &&
+					flt(display_cum_good + current_loss, prec) >= up_state.effective_planned;
+				if (batch_completed + batch_loss <= 0 && !allow_zero_close) {
 					frappe.throw(__("Enter Completed Quantity or Process Loss Quantity greater than 0."));
 				}
-
-				const target_qty = flt(data.for_quantity);
-				if (flt(already_completed + batch_completed + batch_loss, prec) > flt(target_qty, prec)) {
+				if (
+					flt(already_completed + current_loss + batch_completed + batch_loss, prec) >
+					flt(target_qty, prec)
+				) {
 					frappe.throw(
-						already_completed > 0
+						already_completed > 0 || current_loss > 0
 							? __(
-									"Earlier Logs ({0}) + This Batch ({1}) + Process Loss ({2}) = {3} cannot exceed Qty to Manufacture ({4}).",
+									"Earlier Logs ({0}) + Prior Loss ({1}) + This Batch ({2}) + Batch Loss ({3}) = {4} cannot exceed Qty to Manufacture ({5}).",
 									[
 										already_completed,
+										current_loss,
 										batch_completed,
 										batch_loss,
-										flt(already_completed + batch_completed + batch_loss, prec),
+										flt(
+											already_completed + current_loss + batch_completed + batch_loss,
+											prec
+										),
 										target_qty,
 									]
 							  )
@@ -305,16 +339,16 @@ frappe.ui.form.on("Job Card", {
 			__("Update")
 		);
 
-		let upstream_info = null;
 		const update_live_summary = () => {
 			const dlg = frm.job_completion_dialog;
 			if (!dlg || !dlg.fields_dict?.esoft_live_summary) return;
 			const cur_batch = flt(dlg.get_value("completed_qty") || 0, prec);
 			const cur_loss = flt(dlg.get_value("process_loss_qty") || 0, prec);
-			const planned = flt(frm.doc.for_quantity, prec);
+			const planned = flt(dlg.get_value("for_quantity") ?? frm.doc.for_quantity, prec);
+			const up_state = is_upstream_finished(planned);
 			const proj_good = flt(display_cum_good + cur_batch, prec);
 			const total_loss = flt(current_loss + cur_loss, prec);
-			const proj_pending = Math.max(0, flt(planned - proj_good - total_loss, prec));
+			const proj_pending = Math.max(0, flt(up_state.effective_planned - proj_good - total_loss, prec));
 
 			const auto_submit_field = dlg.fields_dict?.auto_submit;
 			if (auto_submit_field) {
@@ -371,7 +405,7 @@ frappe.ui.form.on("Job Card", {
 							<div class="row">
 								<div class="col-xs-6"><strong>${__("Planned")}:</strong> ${planned}</div>
 								<div class="col-xs-6"><strong>${__("Prev Good")}:</strong> ${display_cum_good}</div>
-								<div class="col-xs-6"><strong>${__("Process Loss")}:</strong> ${total_loss}</div>
+								<div class="col-xs-6"><strong>${__("Total Process Loss")}:</strong> ${total_loss}</div>
 								<div class="col-xs-6"><strong>${__("Last Batch")}:</strong> ${last_batch_qty}</div>
 								<div class="col-xs-6"><strong>${__("Current Batch")}:</strong> ${cur_batch}</div>
 								<div class="col-xs-6 text-success"><strong>${__("Projected Good")}:</strong> ${proj_good}</div>
@@ -392,18 +426,30 @@ frappe.ui.form.on("Job Card", {
 					upstream_info = info;
 					const dlg = frm.job_completion_dialog;
 					if (dlg && info && info.has_upstream && info.max_qty !== null && info.max_qty !== undefined) {
-						const capped = Math.min(flt(default_batch_qty, prec), flt(info.max_qty, prec));
+						const capped = Math.max(0, Math.min(flt(default_batch_qty, prec), flt(info.max_qty, prec)));
+						const up_state = is_upstream_finished(
+							flt(dlg.get_value("for_quantity") ?? frm.doc.for_quantity, prec)
+						);
+						const tasks = [];
 						if (capped !== flt(dlg.get_value("completed_qty"), prec)) {
-							dlg.set_value("completed_qty", capped);
+							tasks.push(dlg.set_value("completed_qty", capped));
 						}
-						if (capped < flt(remaining_pending, prec) && dlg.fields_dict?.auto_submit) {
-							dlg.set_value("auto_submit", 0);
+						if (
+							up_state.done &&
+							flt(display_cum_good + current_loss + capped, prec) >= up_state.effective_planned &&
+							dlg.fields_dict?.auto_submit
+						) {
+							tasks.push(dlg.set_value("auto_submit", 1));
+						} else if (capped < flt(remaining_pending, prec) && dlg.fields_dict?.auto_submit) {
+							tasks.push(dlg.set_value("auto_submit", 0));
 						}
+						Promise.all(tasks).then(() => update_live_summary());
+					} else {
+						update_live_summary();
 					}
-					update_live_summary();
 				});
 		}
-		["completed_qty", "process_loss_qty"].forEach((fn) => {
+		["for_quantity", "completed_qty", "process_loss_qty"].forEach((fn) => {
 			const f = frm.job_completion_dialog?.fields_dict?.[fn];
 			if (f && f.$input) {
 				f.$input.on("input change", update_live_summary);

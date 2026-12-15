@@ -477,6 +477,28 @@ class CustomJobCard(JobCard):
 			loss_qty = original_process_loss
 
 		if flt(batch_completed + loss_qty, precision) <= 0:
+			if cint(kwargs.get("auto_submit")) and not self.is_corrective_job_card:
+				effective_target = self._get_effective_completion_target(precision)
+				existing_logs_check = self.get("custom_partial_completion_logs") or []
+				cur_accounted = (
+					sum(
+						flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+						for r in existing_logs_check
+						if r.status == "Active"
+					)
+					if existing_logs_check
+					else flt(self.total_completed_qty, precision) + original_process_loss
+				)
+				if effective_target > 0 and flt(cur_accounted, precision) >= effective_target:
+					self.for_quantity = flt(cur_accounted, precision)
+					self.pending_qty = 0.0
+					self.save()
+					self.submit()
+					if self.work_order:
+						from esoft_custom_bom.overrides.work_order import sync_work_order_production_fields
+
+						sync_work_order_production_fields(self.work_order)
+					return self
 			frappe.throw(_("Completed Qty or Process Loss Qty must be greater than 0."))
 
 		original_total_completed = flt(self.total_completed_qty)
@@ -511,7 +533,7 @@ class CustomJobCard(JobCard):
 
 		self.validate_sequential_operation_release(pending_batch_executed=flt(batch_completed + loss_qty, precision))
 
-		planned_executed = flt(already_completed + batch_completed + loss_qty, precision)
+		planned_executed = flt(already_completed + prev_loss + batch_completed + loss_qty, precision)
 		self.total_completed_qty = already_completed
 		self.flags._partial_batch_completion_qty = planned_executed
 		partial_auto_submit_deferred = False
@@ -528,9 +550,9 @@ class CustomJobCard(JobCard):
 					== flt(kwargs.get("for_quantity"), precision)
 				)
 				if not already_split:
-					cycle_for_qty = max(0.0, flt(total_target - already_completed, precision))
+					cycle_for_qty = max(0.0, flt(total_target - already_completed - prev_loss, precision))
 					kwargs.for_quantity = cycle_for_qty
-					kwargs.pending_qty = flt(cycle_for_qty - batch_completed - loss_qty, precision)
+					kwargs.pending_qty = max(0.0, flt(cycle_for_qty - batch_completed - loss_qty, precision))
 
 			if not self.is_corrective_job_card and remaining_pending > 0 and cint(kwargs.get("auto_submit")):
 				kwargs.auto_submit = 0
@@ -660,29 +682,59 @@ class CustomJobCard(JobCard):
 		if flt(self.process_loss_qty) < 0:
 			frappe.throw(_("Process Loss Qty cannot be negative."))
 		super().validate()
+		precision = self.precision("total_completed_qty") or 2
+		logs = self.get("custom_partial_completion_logs") or []
+		if logs:
+			total_loss = sum(
+				flt(r.process_loss_qty, precision) for r in logs if r.status == "Active"
+			)
+		else:
+			total_loss = flt(self.process_loss_qty, precision)
+		self.custom_total_process_loss_qty = max(
+			flt(total_loss, precision), flt(self.process_loss_qty, precision)
+		)
 		self.validate_operation_qty_within_work_order()
 		self.validate_sequential_operation_release()
 		self.validate_transferred_materials_for_work_order()
 
+	def _get_effective_completion_target(self, precision: int | None = None) -> float:
+		"""Return `for_quantity`, capped at upstream `prev_good_qty` when upstream finished with process loss."""
+		if precision is None:
+			precision = self.precision("total_completed_qty") or 2
+		target = flt(self.for_quantity, precision)
+		if self.is_corrective_job_card or not self.name or not self.work_order or self.is_new():
+			return target
+		info = get_job_card_max_completable_qty(self.name)
+		if info and info.get("has_upstream") and info.get("upstream"):
+			u = info["upstream"]
+			prev_pending = flt(u.get("prev_pending_qty"), precision)
+			prev_good = flt(u.get("prev_good_qty"), precision)
+			if prev_pending <= 0 and prev_good > 0:
+				return min(target, prev_good)
+		return target
+
+	def _get_submit_accounted_qty(self, precision: int) -> float:
+		logs = self.get("custom_partial_completion_logs") or []
+		native_accounted = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
+		tl_accounted = sum(
+			flt(r.completed_qty, precision) + flt(r.process_loss_qty, precision)
+			for r in (self.get("time_logs") or [])
+		)
+		if logs:
+			logs_accounted = sum(
+				flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
+				for r in logs
+				if r.status == "Active"
+			)
+			return max(logs_accounted, native_accounted, tl_accounted)
+		return max(native_accounted, tl_accounted)
+
 	def on_submit(self):
 		if not self.is_corrective_job_card and flt(self.for_quantity) > 0:
 			precision = self.precision("total_completed_qty") or 2
-			logs = self.get("custom_partial_completion_logs") or []
-			native_accounted = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
-			tl_accounted = sum(
-				flt(r.completed_qty, precision) + flt(r.process_loss_qty, precision)
-				for r in (self.get("time_logs") or [])
-			)
-			if logs:
-				logs_accounted = sum(
-					flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
-					for r in logs
-					if r.status == "Active"
-				)
-				accounted = max(logs_accounted, native_accounted, tl_accounted)
-			else:
-				accounted = max(native_accounted, tl_accounted)
-			if flt(accounted, precision) < flt(self.for_quantity, precision):
+			accounted = self._get_submit_accounted_qty(precision)
+			effective_target = self._get_effective_completion_target(precision)
+			if flt(accounted, precision) < effective_target:
 				frappe.throw(
 					_(
 						"Job Card cannot be submitted. The full quantity is not yet completed. "
@@ -698,28 +750,18 @@ class CustomJobCard(JobCard):
 	def before_submit(self):
 		if not self.is_corrective_job_card and flt(self.for_quantity) > 0:
 			precision = self.precision("total_completed_qty") or 2
-			logs = self.get("custom_partial_completion_logs") or []
-			native_accounted = flt(self.total_completed_qty, precision) + flt(self.process_loss_qty, precision)
-			tl_accounted = sum(
-				flt(r.completed_qty, precision) + flt(r.process_loss_qty, precision)
-				for r in (self.get("time_logs") or [])
-			)
-			if logs:
-				logs_accounted = sum(
-					flt(r.batch_completed_qty, precision) + flt(r.process_loss_qty, precision)
-					for r in logs
-					if r.status == "Active"
-				)
-				accounted = max(logs_accounted, native_accounted, tl_accounted)
-			else:
-				accounted = max(native_accounted, tl_accounted)
-			if flt(accounted, precision) < flt(self.for_quantity, precision):
+			accounted = self._get_submit_accounted_qty(precision)
+			effective_target = self._get_effective_completion_target(precision)
+			if flt(accounted, precision) < effective_target:
 				frappe.throw(
 					_(
 						"Job Card cannot be submitted. The full quantity is not yet completed. "
 						"Please complete the remaining quantity first."
 					)
 				)
+			if effective_target < flt(self.for_quantity, precision):
+				self.for_quantity = flt(accounted, precision)
+				self.pending_qty = 0.0
 		self.adjust_for_quantity_for_partial_batch()
 		self.validate_operation_qty_within_work_order()
 		self.validate_sequential_operation_release()

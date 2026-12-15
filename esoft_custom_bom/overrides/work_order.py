@@ -103,6 +103,86 @@ class CustomWorkOrder(WorkOrder):
 				apply_operation_warehouses(self)
 		return res
 
+	def _get_effective_wo_target_qty(self, precision: int | None = None) -> float:
+		"""Return `qty`, capped at upstream finished good qty when upstream Work Order(s) have finished with process loss."""
+		from frappe.utils import flt
+		from esoft_custom_bom.overrides.job_card import _get_job_card_batch_totals
+
+		if precision is None:
+			precision = self.precision("qty") or 2
+		wo_qty = flt(self.qty, precision)
+		if wo_qty <= 0 or not self.get("required_items"):
+			return wo_qty
+
+		effective_target = wo_qty
+		for req in self.get("required_items") or []:
+			up_filters = {
+				"docstatus": 1,
+				"status": ("not in", ["Stopped", "Closed"]),
+				"production_item": req.item_code,
+				"name": ("!=", self.name),
+			}
+			if self.production_plan:
+				up_filters["production_plan"] = self.production_plan
+			else:
+				up_filters["company"] = self.company
+
+			up_wos = frappe.get_all(
+				"Work Order",
+				filters=up_filters,
+				fields=["name", "qty", "produced_qty", "process_loss_qty", "status"],
+			)
+			if not up_wos:
+				continue
+
+			total_up_good = 0.0
+			all_up_done = True
+			for up_wo in up_wos:
+				ops = frappe.get_all(
+					"Work Order Operation",
+					filters={"parent": up_wo.name},
+					fields=["name"],
+					order_by="idx desc",
+					limit=1,
+				)
+				if ops:
+					up_good, up_exec = _get_job_card_batch_totals(up_wo.name, ops[0].name)
+					up_pending = max(0.0, flt(flt(up_wo.qty, precision) - flt(up_exec, precision), precision))
+					total_up_good += flt(up_good, precision)
+				else:
+					up_pending = max(
+						0.0,
+						flt(
+							flt(up_wo.qty, precision)
+							- flt(up_wo.produced_qty, precision)
+							- flt(up_wo.process_loss_qty, precision),
+							precision,
+						),
+					)
+					total_up_good += flt(up_wo.produced_qty, precision)
+				if up_pending > 0 and up_wo.status != "Completed":
+					all_up_done = False
+
+			if all_up_done and total_up_good > 0:
+				per_wo_unit = flt(req.required_qty) / wo_qty
+				if per_wo_unit > 0:
+					up_equiv = flt(total_up_good / per_wo_unit, precision)
+					effective_target = min(effective_target, up_equiv)
+
+		return flt(effective_target, precision)
+
+	def get_status(self, status=None):
+		from frappe.utils import flt
+
+		status = super().get_status(status)
+		if status == "In Process" and self.docstatus == 1 and flt(self.qty) > 0:
+			precision = self.precision("qty") or 2
+			effective_target = self._get_effective_wo_target_qty(precision)
+			accounted = flt(self.produced_qty, precision) + flt(self.process_loss_qty, precision)
+			if effective_target > 0 and effective_target < flt(self.qty, precision) and accounted >= effective_target:
+				return "Completed"
+		return status
+
 	def _fill_missing_row_warehouses_only(self):
 		"""Backfill any blank source_warehouse rows on a saved Draft without clobbering manual row edits."""
 		from esoft_custom_bom.manufacturing.operation_warehouses import resolve_work_order_warehouses
@@ -237,14 +317,24 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 	total_completed_qty = flt(summary.get("completed_good_qty"), precision)
 	pending_qty = max(0.0, flt(flt(summary.get("planned_qty"), precision) - total_completed_qty, precision))
 
+	updates = {
+		"custom_last_completed_qty": last_completed_qty,
+		"custom_pending_qty": pending_qty,
+		"custom_total_completed_qty": total_completed_qty,
+		"custom_total_process_loss_qty": flt(summary.get("process_loss_qty"), precision),
+	}
+	wo_doc = frappe.get_doc("Work Order", work_order)
+	if wo_doc.docstatus == 1:
+		computed_status = wo_doc.get_status()
+		if computed_status == "Completed":
+			updates["custom_pending_qty"] = 0.0
+			if wo_doc.status != "Completed":
+				updates["status"] = "Completed"
+
 	frappe.db.set_value(
 		"Work Order",
 		work_order,
-		{
-			"custom_last_completed_qty": last_completed_qty,
-			"custom_pending_qty": pending_qty,
-			"custom_total_completed_qty": total_completed_qty,
-		},
+		updates,
 		update_modified=False,
 	)
 

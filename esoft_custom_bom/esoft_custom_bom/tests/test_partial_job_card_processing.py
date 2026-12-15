@@ -1576,3 +1576,113 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		self.assertEqual(flt(vals2.custom_last_completed_qty), 4.0)
 		self.assertEqual(flt(vals2.custom_total_completed_qty), 8.0)
 		self.assertEqual(flt(vals2.custom_pending_qty), 2.0)
+
+	def test_20_record_production_with_unbooked_loss_and_downstream_jc(self):
+		"""Verify Record Production handles good+loss, 100%-loss consumption, and downstream JC sync."""
+		from esoft_custom_bom.overrides.job_card import get_job_card_max_completable_qty
+		from esoft_custom_bom.overrides.work_order import get_work_order_production_summary
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-20", stic_ratio=1.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 20.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 20.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo_bu = wos[chain.parts.bu]
+		wo_an = wos[chain.parts.an]
+
+		# Case 1: Upstream WO batch 1 (8 good, 0 loss) -> Manufacture SE for 8
+		jc_bu_name = frappe.db.get_value("Job Card", {"work_order": wo_bu.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_bu_name, qty=10.0)
+		jc_bu = frappe.get_doc("Job Card", jc_bu_name)
+		jc_bu.append("time_logs", {"from_time": "2025-12-04 08:00:00", "completed_qty": 0.0})
+		jc_bu.complete_job_card(qty=8.0, process_loss_qty=0.0, end_time="2025-12-04 08:30:00", auto_submit=0)
+		self._run_wo_finish(wo_bu.name, 8.0)
+
+		# Transfer 8 to downstream Anodising and complete 7 good + 1 loss (8 executed) on downstream JC
+		jc_an_name = frappe.db.get_value("Job Card", {"work_order": wo_an.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_an_name, qty=8.0)
+		jc_an = frappe.get_doc("Job Card", jc_an_name)
+		jc_an.append("time_logs", {"from_time": "2025-12-04 09:00:00", "completed_qty": 0.0})
+		jc_an.complete_job_card(qty=7.0, process_loss_qty=1.0, end_time="2025-12-04 09:30:00", auto_submit=0)
+
+		# Upstream WO batch 2 (1 good + 1 process loss)
+		jc_bu.reload()
+		jc_bu.append("time_logs", {"from_time": "2025-12-04 10:00:00", "completed_qty": 0.0})
+		jc_bu.complete_job_card(qty=1.0, process_loss_qty=1.0, end_time="2025-12-04 10:30:00", auto_submit=1)
+
+		summary = get_work_order_production_summary(wo_bu.name)
+		self.assertEqual(flt(summary["completed_good_qty"]), 9.0)
+		self.assertEqual(flt(summary["process_loss_qty"]), 1.0)
+		self.assertEqual(flt(summary["manufactured_qty"]), 8.0)
+		self.assertEqual(flt(summary["eligible_for_manufacture"]), 1.0)
+		self.assertEqual(flt(summary["unbooked_process_loss"]), 1.0)
+
+		# Downstream JC executed 8 vs upstream JC good 9 -> 1 available
+		jc_an_info_before = get_job_card_max_completable_qty(jc_an_name)
+		self.assertTrue(jc_an_info_before["has_upstream"])
+		self.assertEqual(flt(jc_an_info_before["max_qty"]), 1.0)
+
+		# Record Production passes eligible (1) + unbooked_process_loss (1) = 2 to make_stock_entry
+		se_mfg = frappe.get_doc(
+			wo_make_stock_entry(
+				wo_bu.name,
+				"Manufacture",
+				qty=summary["eligible_for_manufacture"] + summary["unbooked_process_loss"],
+			)
+		)
+		self.assertEqual(flt(se_mfg.fg_completed_qty), 2.0)
+		self.assertEqual(flt(se_mfg.process_loss_qty), 1.0)
+		fg_rows = [r for r in se_mfg.items if r.is_finished_item]
+		self.assertEqual(len(fg_rows), 1)
+		self.assertEqual(flt(fg_rows[0].qty), 1.0)
+		se_mfg.insert()
+		se_mfg.submit()
+
+		summary_after = get_work_order_production_summary(wo_bu.name)
+		self.assertEqual(flt(summary_after["manufactured_qty"]), 9.0)
+		self.assertEqual(flt(summary_after["eligible_for_manufacture"]), 0.0)
+		self.assertEqual(flt(summary_after["unbooked_process_loss"]), 0.0)
+		self.assertEqual(flt(summary_after["available_downstream_qty"]), 1.0)
+
+		# Downstream JC now receives 1 more unit and completes 1 good (total 8 good, 1 loss - NOT double-counted!)
+		self._run_jc_mtm(jc_an_name, qty=1.0)
+		jc_an.reload()
+		jc_an.append("time_logs", {"from_time": "2025-12-04 11:00:00", "completed_qty": 0.0})
+		jc_an.complete_job_card(qty=1.0, process_loss_qty=0.0, end_time="2025-12-04 11:30:00", auto_submit=0)
+		jc_an.reload()
+		self.assertEqual(flt(jc_an.for_quantity), 10.0)
+		self.assertEqual(flt(jc_an.pending_qty), 1.0)
+		self.assertEqual(flt(jc_an.total_completed_qty), 8.0)
+		self.assertEqual(flt(jc_an.process_loss_qty), 1.0)
+
+		# Case 2: 100% process loss batch on standalone WO (4 good manufactured, then 0 good + 1 loss)
+		chain2 = self._build_buffing_anodising_glossing_chain("T-PJC-20L", stic_ratio=1.0)
+		_receive_stock(chain2.parts.ch, "W - Charak HA - NCI", 10.0)
+		wos2 = self._create_pp_with_job_card_wos(chain2, qty=5.0)
+		wo2 = wos2[chain2.parts.bu]
+		jc2_name = frappe.db.get_value("Job Card", {"work_order": wo2.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc2_name, qty=5.0)
+		jc2 = frappe.get_doc("Job Card", jc2_name)
+		jc2.append("time_logs", {"from_time": "2025-12-04 12:00:00", "completed_qty": 0.0})
+		jc2.complete_job_card(qty=4.0, process_loss_qty=0.0, end_time="2025-12-04 12:30:00", auto_submit=0)
+		self._run_wo_finish(wo2.name, 4.0)
+
+		jc2.reload()
+		jc2.append("time_logs", {"from_time": "2025-12-04 13:00:00", "completed_qty": 0.0})
+		jc2.complete_job_card(qty=0.0, process_loss_qty=1.0, end_time="2025-12-04 13:30:00", auto_submit=1)
+
+		sum2 = get_work_order_production_summary(wo2.name)
+		self.assertEqual(flt(sum2["eligible_for_manufacture"]), 0.0)
+		self.assertEqual(flt(sum2["unbooked_process_loss"]), 1.0)
+
+		se_cons = frappe.get_doc(
+			wo_make_stock_entry(
+				wo2.name,
+				"Material Consumption for Manufacture",
+				qty=sum2["unbooked_process_loss"],
+			)
+		)
+		self.assertEqual(se_cons.purpose, "Material Consumption for Manufacture")
+		self.assertEqual(flt(se_cons.fg_completed_qty), 1.0)
+		se_cons.insert()
+		se_cons.submit()
+		self.assertEqual(se_cons.docstatus, 1)

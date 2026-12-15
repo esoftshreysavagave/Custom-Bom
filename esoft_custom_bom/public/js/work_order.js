@@ -31,7 +31,7 @@ frappe.ui.form.on("Work Order", {
 						<div class="row">
 							<div class="col-sm-3"><strong>${__("Planned Qty")}:</strong> ${s.planned_qty}</div>
 							<div class="col-sm-3"><strong>${__("Completed Good")}:</strong> ${s.completed_good_qty}</div>
-							<div class="col-sm-3"><strong>${__("Process Loss")}:</strong> ${s.process_loss_qty}</div>
+							<div class="col-sm-3"><strong>${__("Total Process Loss")}:</strong> ${s.process_loss_qty}</div>
 							<div class="col-sm-3"><strong>${__("Pending Qty")}:</strong> ${s.pending_qty}</div>
 						</div>
 						<div class="row mt-1">
