@@ -24,7 +24,7 @@ frappe.ui.form.on("Work Order", {
 				work_order: frm.doc.name,
 			})
 			.then((s) => {
-				if (!s || !frm.dashboard) return;
+				if (!s || !frm.dashboard || !frm.dashboard.$wrapper) return;
 				frm.dashboard.$wrapper.find(".esoft-wo-prod-summary").remove();
 				frm.dashboard.add_section(
 					`<div class="esoft-wo-prod-summary p-2" style="font-size: 12px;">

@@ -178,7 +178,15 @@ class CustomWorkOrder(WorkOrder):
 		if status == "In Process" and self.docstatus == 1 and flt(self.qty) > 0:
 			precision = self.precision("qty") or 2
 			effective_target = self._get_effective_wo_target_qty(precision)
-			accounted = flt(self.produced_qty, precision) + flt(self.process_loss_qty, precision)
+			summary_loss = 0.0
+			if self.get("operations"):
+				from esoft_custom_bom.overrides.job_card import _get_job_card_batch_totals
+
+				last_op = sorted(self.get("operations") or [], key=lambda r: r.idx or 0)[-1]
+				completed_good, executed = _get_job_card_batch_totals(self.name, last_op.name)
+				summary_loss = max(0.0, flt(executed - completed_good, precision))
+			total_loss = max(flt(self.process_loss_qty, precision), summary_loss)
+			accounted = flt(self.produced_qty, precision) + total_loss
 			if effective_target > 0 and effective_target < flt(self.qty, precision) and accounted >= effective_target:
 				return "Completed"
 		return status
