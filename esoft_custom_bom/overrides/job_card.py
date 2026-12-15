@@ -690,9 +690,10 @@ class CustomJobCard(JobCard):
 			)
 		else:
 			total_loss = flt(self.process_loss_qty, precision)
-		self.custom_total_process_loss_qty = max(
-			flt(total_loss, precision), flt(self.process_loss_qty, precision)
-		)
+		if frappe.db.has_column("Job Card", "custom_total_process_loss_qty"):
+			self.custom_total_process_loss_qty = max(
+				flt(total_loss, precision), flt(self.process_loss_qty, precision)
+			)
 		self.validate_operation_qty_within_work_order()
 		self.validate_sequential_operation_release()
 		self.validate_transferred_materials_for_work_order()

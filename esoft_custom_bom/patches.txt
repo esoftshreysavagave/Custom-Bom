@@ -5,3 +5,4 @@
 [post_model_sync]
 # Patches added in this section will be executed after doctypes are migrated
 esoft_custom_bom.patches.setup_operation_warehouses
+esoft_custom_bom.patches.add_total_process_loss_qty_field

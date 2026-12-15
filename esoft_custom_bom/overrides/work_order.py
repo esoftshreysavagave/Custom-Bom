@@ -321,8 +321,9 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 		"custom_last_completed_qty": last_completed_qty,
 		"custom_pending_qty": pending_qty,
 		"custom_total_completed_qty": total_completed_qty,
-		"custom_total_process_loss_qty": flt(summary.get("process_loss_qty"), precision),
 	}
+	if frappe.db.has_column("Work Order", "custom_total_process_loss_qty"):
+		updates["custom_total_process_loss_qty"] = flt(summary.get("process_loss_qty"), precision)
 	wo_doc = frappe.get_doc("Work Order", work_order)
 	if wo_doc.docstatus == 1:
 		computed_status = wo_doc.get_status()
