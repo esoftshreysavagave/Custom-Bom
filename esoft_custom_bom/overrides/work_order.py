@@ -139,6 +139,7 @@ def get_work_order_production_summary(work_order: str) -> dict:
 	wo = frappe.get_doc("Work Order", work_order)
 	from frappe.utils import flt
 	from esoft_custom_bom.overrides.job_card import _get_job_card_batch_totals
+	from esoft_custom_bom.overrides.stock_entry import get_remaining_operation_process_loss
 
 	precision = wo.precision("qty") or 2
 	planned_qty = flt(wo.qty, precision)
@@ -192,6 +193,9 @@ def get_work_order_production_summary(work_order: str) -> dict:
 		claimed_qty = max(0.0, flt(claimed_res[0][0], precision)) if claimed_res and claimed_res[0] else 0.0
 
 	available_downstream_qty = max(0.0, flt(manufactured_qty - claimed_qty, precision))
+	unbooked_process_loss = (
+		get_remaining_operation_process_loss(wo.name, precision=precision) if ops else 0.0
+	)
 
 	return {
 		"planned_qty": planned_qty,
@@ -200,6 +204,7 @@ def get_work_order_production_summary(work_order: str) -> dict:
 		"pending_qty": pending_qty,
 		"manufactured_qty": manufactured_qty,
 		"eligible_for_manufacture": eligible_for_manufacture,
+		"unbooked_process_loss": unbooked_process_loss,
 		"available_downstream_qty": available_downstream_qty,
 	}
 

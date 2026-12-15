@@ -84,7 +84,15 @@ function open_record_production_dialog(frm) {
 		.then((s) => {
 			if (!s) return;
 			const eligible = flt(s.eligible_for_manufacture);
-			const render_summary = (current_qty) => `
+			const unbooked_loss = flt(s.unbooked_process_loss);
+			const is_loss_only = eligible <= 0 && unbooked_loss > 0;
+			const max_qty = is_loss_only ? unbooked_loss : eligible;
+
+			const render_summary = (current_qty) => {
+				const se_total_qty = is_loss_only
+					? flt(current_qty)
+					: flt(current_qty) + unbooked_loss;
+				return `
 				<div class="esoft-wo-record-summary p-2 mb-2 border rounded" style="font-size: 12px; background: var(--bg-light-gray, #f8f9fa);">
 					<div class="row">
 						<div class="col-sm-6"><strong>${__("Planned Qty")}:</strong> ${flt(s.planned_qty)}</div>
@@ -98,11 +106,23 @@ function open_record_production_dialog(frm) {
 						<div class="col-sm-6"><strong>${__("Already Manufactured")}:</strong> ${flt(s.manufactured_qty)}</div>
 						<div class="col-sm-6"><strong>${__("Eligible for Manufacture")}:</strong> ${eligible}</div>
 					</div>
+					${
+						unbooked_loss > 0
+							? `<div class="row mt-1">
+								<div class="col-sm-12"><strong>${__("Unbooked Process Loss")}:</strong> ${unbooked_loss}</div>
+							</div>`
+							: ""
+					}
 					<div class="row mt-2 pt-1 border-top">
-						<div class="col-sm-12"><strong>${__("Qty Being Recorded Now")}:</strong> <span class="text-primary">${flt(current_qty)}</span></div>
+						<div class="col-sm-12"><strong>${__("Qty Being Recorded Now")}:</strong> <span class="text-primary">${flt(current_qty)}</span>${
+							!is_loss_only && unbooked_loss > 0
+								? ` <span class="text-muted">(${__("Stock Entry Total incl. Process Loss")}: ${se_total_qty})</span>`
+								: ""
+						}</div>
 					</div>
 				</div>
 			`;
+			};
 
 			const d = new frappe.ui.Dialog({
 				title: __("Record Production"),
@@ -110,13 +130,15 @@ function open_record_production_dialog(frm) {
 					{
 						fieldtype: "HTML",
 						fieldname: "summary_html",
-						options: render_summary(eligible),
+						options: render_summary(max_qty),
 					},
 					{
 						fieldtype: "Float",
 						fieldname: "qty",
-						label: __("Quantity to Manufacture"),
-						default: eligible,
+						label: is_loss_only
+							? __("Process Loss Qty to Consume")
+							: __("Quantity to Manufacture"),
+						default: max_qty,
 						reqd: 1,
 						onchange() {
 							d.fields_dict.summary_html.$wrapper.html(
@@ -125,29 +147,38 @@ function open_record_production_dialog(frm) {
 						},
 					},
 				],
-				primary_action_label: __("Create Manufacture Stock Entry"),
+				primary_action_label: is_loss_only
+					? __("Create Material Consumption Entry")
+					: __("Create Manufacture Stock Entry"),
 				primary_action(values) {
 					const qty = flt(values.qty);
 					if (qty <= 0) {
-						frappe.msgprint(__("Quantity to Manufacture must be greater than zero."));
+						frappe.msgprint(__("Quantity must be greater than zero."));
 						return;
 					}
-					if ((frm.doc.operations || []).length && qty > eligible) {
+					if ((frm.doc.operations || []).length && qty > max_qty) {
 						frappe.msgprint(
-							__("Quantity ({0}) cannot exceed Eligible for Manufacture ({1}).", [
-								qty,
-								eligible,
-							])
+							is_loss_only
+								? __("Quantity ({0}) cannot exceed Unbooked Process Loss ({1}).", [
+										qty,
+										max_qty,
+									])
+								: __("Quantity ({0}) cannot exceed Eligible for Manufacture ({1}).", [
+										qty,
+										eligible,
+									])
 						);
 						return;
 					}
+					const purpose = is_loss_only ? "Material Consumption for Manufacture" : "Manufacture";
+					const se_qty = is_loss_only ? qty : qty + unbooked_loss;
 					d.hide();
 					frappe.call({
 						method: "erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry",
 						args: {
 							work_order_id: frm.doc.name,
-							purpose: "Manufacture",
-							qty: qty,
+							purpose: purpose,
+							qty: se_qty,
 						},
 						callback(r) {
 							if (r.message) {

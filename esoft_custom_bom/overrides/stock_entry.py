@@ -12,6 +12,44 @@ from frappe.utils import cint, flt
 from esoft_custom_bom.manufacturing.stock_entry import validate_global_work_order_manufacture_cap
 
 
+def get_remaining_operation_process_loss(
+	work_order: str,
+	exclude_stock_entry: str | None = None,
+	precision: int | None = None,
+) -> float:
+	"""Return unbooked operation process loss (`MAX(Work Order Operation.process_loss_qty) - booked SE loss`)."""
+	if not work_order:
+		return 0.0
+
+	if precision is None:
+		precision = frappe.get_precision("Stock Entry", "process_loss_qty") or 2
+
+	op_data = frappe.get_all(
+		"Work Order Operation",
+		filters={"parent": work_order},
+		fields=[{"MAX": "process_loss_qty", "as": "process_loss_qty"}],
+	)
+	op_process_loss = flt(op_data[0].process_loss_qty) if op_data and op_data[0].process_loss_qty else 0.0
+	if op_process_loss <= 0:
+		return 0.0
+
+	se_filters = {
+		"work_order": work_order,
+		"purpose": "Manufacture",
+		"docstatus": 1,
+	}
+	if exclude_stock_entry:
+		se_filters["name"] = ("!=", exclude_stock_entry)
+
+	booked_data = frappe.get_all(
+		"Stock Entry",
+		filters=se_filters,
+		fields=[{"SUM": "process_loss_qty", "as": "booked_loss"}],
+	)
+	already_booked = flt(booked_data[0].booked_loss) if booked_data and booked_data[0].booked_loss else 0.0
+	return max(0.0, flt(op_process_loss - already_booked, precision))
+
+
 class CustomStockEntry(StockEntry):
 	def before_validate(self):
 		if hasattr(super(), "before_validate"):
@@ -216,42 +254,23 @@ class CustomStockEntry(StockEntry):
 			return super().set_process_loss_qty()
 
 		precision = self.precision("process_loss_qty")
-		op_data = frappe.get_all(
-			"Work Order Operation",
-			filters={"parent": self.work_order},
-			fields=[{"MAX": "process_loss_qty", "as": "process_loss_qty"}],
+		remaining_op_loss = get_remaining_operation_process_loss(
+			self.work_order, exclude_stock_entry=self.name, precision=precision
 		)
-		op_process_loss = flt(op_data[0].process_loss_qty) if op_data and op_data[0].process_loss_qty else 0.0
 
-		if op_process_loss > 0:
-			se_filters = {
-				"work_order": self.work_order,
-				"purpose": "Manufacture",
-				"docstatus": 1,
-			}
-			if self.name:
-				se_filters["name"] = ("!=", self.name)
-			booked_data = frappe.get_all(
-				"Stock Entry",
-				filters=se_filters,
-				fields=[{"SUM": "process_loss_qty", "as": "booked_loss"}],
+		if remaining_op_loss > 0:
+			target_loss = (
+				min(remaining_op_loss, flt(self.fg_completed_qty, precision))
+				if flt(self.fg_completed_qty) > 0
+				else remaining_op_loss
 			)
-			already_booked = flt(booked_data[0].booked_loss) if booked_data and booked_data[0].booked_loss else 0.0
-			remaining_op_loss = max(0.0, flt(op_process_loss - already_booked, precision))
-
-			if remaining_op_loss > 0:
-				target_loss = (
-					min(remaining_op_loss, flt(self.fg_completed_qty, precision))
-					if flt(self.fg_completed_qty) > 0
-					else remaining_op_loss
+			target_loss = flt(target_loss, precision)
+			if flt(self.process_loss_qty, precision) != target_loss:
+				self.process_loss_qty = target_loss
+				frappe.msgprint(
+					_("The Process Loss Qty has reset as per job cards Process Loss Qty"),
+					alert=True,
 				)
-				target_loss = flt(target_loss, precision)
-				if flt(self.process_loss_qty, precision) != target_loss:
-					self.process_loss_qty = target_loss
-					frappe.msgprint(
-						_("The Process Loss Qty has reset as per job cards Process Loss Qty"),
-						alert=True,
-					)
 
 		if not self.process_loss_percentage and not self.process_loss_qty and self.bom_no:
 			self.process_loss_percentage = frappe.get_cached_value(
