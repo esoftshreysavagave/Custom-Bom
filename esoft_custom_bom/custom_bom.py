@@ -1,11 +1,28 @@
 import frappe
-from erpnext.manufacturing.doctype.bom_creator.bom_creator import (
-    BOMCreator,
-    BOM_FIELDS,
-    BOM_ITEM_FIELDS,
-)
+from erpnext.manufacturing.doctype.bom_creator.bom_creator import BOMCreator
+
+try:
+    from erpnext.manufacturing.doctype.bom_creator.bom_creator import (
+        BOM_FIELDS,
+        BOM_ITEM_FIELDS,
+    )
+except ImportError:
+    from erpnext.manufacturing.doctype.bom_creator.bom_plan import BOM_FIELDS
+
+    BOM_ITEM_FIELDS = (
+        "item_code",
+        "item_name",
+        "item_group",
+        "uom",
+        "qty",
+        "rate",
+        "amount",
+        "sourced_by_supplier",
+        "do_not_explode",
+    )
+
 # Ensure the patch is loaded when this module is used
-import esoft_custom_bom.patches.bom_validate 
+import esoft_custom_bom.patches.bom_validate
 
 class CustomBOM(BOMCreator):
     def validate_duplicate_item(self):
@@ -36,6 +53,38 @@ class CustomBOM(BOMCreator):
                 )
             else:
                 item_map[key] = row.idx
+
+    def get_bom_plan(self):
+        plan = super().get_bom_plan()
+
+        def get_existing_boms():
+            if plan.design.is_new():
+                return {}
+            return dict(
+                frappe.get_all(
+                    "BOM",
+                    filters={"bom_creator": plan.design.name, "docstatus": ["in", [0, 1]]},
+                    fields=["item", "name"],
+                    order_by="creation",
+                    as_list=True,
+                )
+            )
+
+        def submit_bom(bom):
+            bom.flags.ignore_permissions = True
+            frappe.flags.allow_draft_subassembly_bom = True
+            try:
+                bom.insert(ignore_permissions=True)
+            except Exception:
+                frappe.log_error("Custom BOM Creator Error")
+                raise
+            finally:
+                frappe.flags.allow_draft_subassembly_bom = False
+            return bom.name
+
+        plan.get_existing_boms = get_existing_boms
+        plan.submit_bom = submit_bom
+        return plan
 
     def create_boms(self):
         # We call the standard create_boms but the create_bom 
