@@ -1686,3 +1686,139 @@ class TestPartialJobCardProcessing(IntegrationTestCase):
 		se_cons.insert()
 		se_cons.submit()
 		self.assertEqual(se_cons.docstatus, 1)
+
+	def test_21_zero_op_work_order_record_production_and_completion(self):
+		"""Verify 0-operation WOs report eligible_for_manufacture and allow completion at upstream effective target."""
+		from esoft_custom_bom.overrides.work_order import get_work_order_production_summary
+
+		chain = self._build_buffing_anodising_glossing_chain("T-PJC-21", stic_ratio=1.0)
+		_receive_stock(chain.parts.ch, "W - Charak HA - NCI", 20.0)
+		_receive_stock(chain.parts.stic, "Stores - NCI", 20.0)
+		wos = self._create_pp_with_job_card_wos(chain, qty=10.0)
+		wo_up = wos[chain.parts.bu]
+
+		jc_up_name = frappe.db.get_value("Job Card", {"work_order": wo_up.name, "docstatus": 0}, "name")
+		self._run_jc_mtm(jc_up_name, qty=10.0)
+		jc_up = frappe.get_doc("Job Card", jc_up_name)
+		jc_up.append("time_logs", {"from_time": "2025-12-05 08:00:00", "completed_qty": 0.0})
+		jc_up.complete_job_card(qty=8.0, process_loss_qty=2.0, end_time="2025-12-05 09:00:00", auto_submit=1)
+
+		se_up_mfg = frappe.get_doc(wo_make_stock_entry(wo_up.name, "Manufacture", qty=10.0))
+		se_up_mfg.insert(ignore_permissions=True)
+		se_up_mfg.submit()
+		wo_up.reload()
+		self.assertEqual(wo_up.status, "Completed")
+
+		fg_code = _ensure_test_item("T-PJC-21-SFG").name
+		bom_fg = frappe.get_doc(
+			{
+				"doctype": "BOM",
+				"item": fg_code,
+				"company": NCI_COMPANY,
+				"quantity": 1.0,
+				"with_operations": 0,
+				"transfer_material_against": "Work Order",
+				"is_active": 1,
+				"is_default": 1,
+				"items": [
+					{
+						"item_code": chain.parts.bu,
+						"qty": 1.0,
+						"uom": "Nos",
+						"source_warehouse": wo_up.fg_warehouse,
+					}
+				],
+			}
+		)
+		bom_fg.insert(ignore_permissions=True)
+		bom_fg.submit()
+
+		wo_fg = frappe.get_doc(
+			{
+				"doctype": "Work Order",
+				"production_item": fg_code,
+				"bom_no": bom_fg.name,
+				"qty": 10.0,
+				"company": NCI_COMPANY,
+				"skip_transfer": 0,
+				"use_multi_level_bom": 0,
+				"wip_warehouse": "Work In Progress - NCI",
+				"fg_warehouse": "Finished Goods - NCI",
+				"source_warehouse": wo_up.fg_warehouse,
+			}
+		)
+		wo_fg.insert(ignore_permissions=True)
+		wo_fg.submit()
+
+		# Before transfer: eligible_for_manufacture is 0
+		sum_before = get_work_order_production_summary(wo_fg.name)
+		self.assertEqual(flt(sum_before["eligible_for_manufacture"]), 0.0)
+
+		# Transfer 8 units
+		se_mtm = frappe.get_doc(wo_make_stock_entry(wo_fg.name, "Material Transfer for Manufacture", qty=8.0))
+		se_mtm.insert(ignore_permissions=True)
+		se_mtm.submit()
+
+		sum_after_mtm = get_work_order_production_summary(wo_fg.name)
+		self.assertEqual(flt(sum_after_mtm["eligible_for_manufacture"]), 8.0)
+
+		# Cannot complete while produced_qty (0) < effective_target (8)
+		wo_fg.reload()
+		with self.assertRaisesRegex(frappe.ValidationError, "Work Order cannot be completed"):
+			wo_fg.update_status("Completed")
+
+		# Manufacture the 8 transferred units -> auto-completes at upstream effective target (8)
+		se_fg_mfg = frappe.get_doc(
+			wo_make_stock_entry(wo_fg.name, "Manufacture", qty=sum_after_mtm["eligible_for_manufacture"])
+		)
+		se_fg_mfg.insert(ignore_permissions=True)
+		se_fg_mfg.submit()
+
+		wo_fg.reload()
+		self.assertEqual(flt(wo_fg.produced_qty), 8.0)
+		self.assertEqual(wo_fg.status, "Completed")
+		wo_fg.update_status("Completed")
+		self.assertEqual(flt(get_work_order_production_summary(wo_fg.name)["eligible_for_manufacture"]), 0.0)
+
+		# 2. Zero-op WO with skip_transfer=1 reports full remaining qty as eligible_for_manufacture
+		skip_code = _ensure_test_item("T-PJC-21-SKIP").name
+		bom_skip = frappe.get_doc(
+			{
+				"doctype": "BOM",
+				"item": skip_code,
+				"company": NCI_COMPANY,
+				"quantity": 1.0,
+				"with_operations": 0,
+				"is_active": 1,
+				"is_default": 1,
+				"items": [
+					{
+						"item_code": chain.parts.ch,
+						"qty": 1.0,
+						"uom": "Nos",
+						"source_warehouse": "W - Charak HA - NCI",
+					}
+				],
+			}
+		)
+		bom_skip.insert(ignore_permissions=True)
+		bom_skip.submit()
+
+		wo_skip = frappe.get_doc(
+			{
+				"doctype": "Work Order",
+				"production_item": skip_code,
+				"bom_no": bom_skip.name,
+				"qty": 5.0,
+				"company": NCI_COMPANY,
+				"skip_transfer": 1,
+				"use_multi_level_bom": 0,
+				"fg_warehouse": "Finished Goods - NCI",
+				"source_warehouse": "W - Charak HA - NCI",
+			}
+		)
+		wo_skip.insert(ignore_permissions=True)
+		wo_skip.submit()
+		wo_skip.db_set("skip_transfer", 1, update_modified=False)
+		sum_skip = get_work_order_production_summary(wo_skip.name)
+		self.assertEqual(flt(sum_skip["eligible_for_manufacture"]), 5.0)

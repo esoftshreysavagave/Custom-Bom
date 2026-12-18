@@ -632,18 +632,24 @@ class CustomJobCard(JobCard):
 			return flt(max(logs_accounted + pending_flag, native_accounted, tl_accounted), precision)
 		return flt(max(native_accounted, tl_accounted, pending_flag), precision)
 
+	def _get_effective_target_qty(self, precision: int | None = None) -> float:
+		return self._get_effective_completion_target(precision)
+
 	def set_status(self, update_status=False):
 		super().set_status(update_status=False)
 		if self.docstatus < 2 and not self.is_corrective_job_card and flt(self.for_quantity) > 0:
 			precision = self.precision("total_completed_qty") or 2
 			accounted = self._get_accounted_qty(include_pending_flag=False)
-			if flt(accounted, precision) < flt(self.for_quantity, precision):
+			effective_target = self._get_effective_target_qty(precision)
+			if flt(accounted, precision) < effective_target:
 				if self.is_paused:
 					self.status = "On Hold"
 				elif self.get("time_logs") or self.get("custom_partial_completion_logs") or accounted > 0:
 					self.status = "Work In Progress"
 				elif self.status == "Completed":
 					self.status = "Open"
+			elif effective_target > 0:
+				self.status = "Completed"
 		if update_status:
 			self.db_set("status", self.status)
 
@@ -667,7 +673,8 @@ class CustomJobCard(JobCard):
 					accounted = max(logs_accounted + pending_flag, native_accounted, tl_accounted)
 				else:
 					accounted = max(native_accounted, tl_accounted, pending_flag)
-				if flt(accounted, precision) < flt(self.for_quantity, precision):
+				effective_target = self._get_effective_target_qty(precision)
+				if flt(accounted, precision) < effective_target:
 					frappe.throw(
 						_(
 							"Job Card cannot be submitted. The full quantity is not yet completed. "
@@ -711,8 +718,12 @@ class CustomJobCard(JobCard):
 			prev_pending = flt(u.get("prev_pending_qty"), precision)
 			prev_good = flt(u.get("prev_good_qty"), precision)
 			if prev_pending <= 0 and prev_good > 0:
-				return min(target, prev_good)
-		return target
+				target = min(target, prev_good)
+		if frappe.db.exists("Work Order", self.work_order):
+			wo = frappe.get_cached_doc("Work Order", self.work_order)
+			if hasattr(wo, "_get_effective_wo_target_qty"):
+				target = min(target, flt(wo._get_effective_wo_target_qty(precision), precision))
+		return flt(target, precision)
 
 	def _get_submit_accounted_qty(self, precision: int) -> float:
 		logs = self.get("custom_partial_completion_logs") or []

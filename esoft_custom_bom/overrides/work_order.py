@@ -83,9 +83,8 @@ class CustomWorkOrder(WorkOrder):
 
 		if self.docstatus == 1 and (target_status == "Completed" or self.status == "Completed"):
 			precision = self.precision("qty") or 2
-			if flt(self.produced_qty, precision) + flt(self.process_loss_qty, precision) < flt(
-				self.qty, precision
-			):
+			effective_target, accounted = self._get_effective_target_and_accounted_qty(precision)
+			if accounted < effective_target:
 				frappe.throw(
 					_(
 						"Work Order cannot be completed. Production is still pending. "
@@ -171,22 +170,30 @@ class CustomWorkOrder(WorkOrder):
 
 		return flt(effective_target, precision)
 
+	def _get_effective_target_and_accounted_qty(self, precision: int | None = None) -> tuple[float, float]:
+		from frappe.utils import flt
+
+		if precision is None:
+			precision = self.precision("qty") or 2
+		effective_target = self._get_effective_wo_target_qty(precision)
+		summary_loss = 0.0
+		if self.get("operations"):
+			from esoft_custom_bom.overrides.job_card import _get_job_card_batch_totals
+
+			last_op = sorted(self.get("operations") or [], key=lambda r: r.idx or 0)[-1]
+			completed_good, executed = _get_job_card_batch_totals(self.name, last_op.name)
+			summary_loss = max(0.0, flt(executed - completed_good, precision))
+		total_loss = max(flt(self.process_loss_qty, precision), summary_loss)
+		accounted = flt(flt(self.produced_qty, precision) + total_loss, precision)
+		return effective_target, accounted
+
 	def get_status(self, status=None):
 		from frappe.utils import flt
 
 		status = super().get_status(status)
 		if status == "In Process" and self.docstatus == 1 and flt(self.qty) > 0:
 			precision = self.precision("qty") or 2
-			effective_target = self._get_effective_wo_target_qty(precision)
-			summary_loss = 0.0
-			if self.get("operations"):
-				from esoft_custom_bom.overrides.job_card import _get_job_card_batch_totals
-
-				last_op = sorted(self.get("operations") or [], key=lambda r: r.idx or 0)[-1]
-				completed_good, executed = _get_job_card_batch_totals(self.name, last_op.name)
-				summary_loss = max(0.0, flt(executed - completed_good, precision))
-			total_loss = max(flt(self.process_loss_qty, precision), summary_loss)
-			accounted = flt(self.produced_qty, precision) + total_loss
+			effective_target, accounted = self._get_effective_target_and_accounted_qty(precision)
 			if effective_target > 0 and effective_target < flt(self.qty, precision) and accounted >= effective_target:
 				return "Completed"
 		return status
@@ -256,7 +263,23 @@ def get_work_order_production_summary(work_order: str) -> dict:
 		(wo.name,),
 	)
 	manufactured_qty = flt(mfg_res[0][0], precision) if mfg_res and mfg_res[0] else 0.0
-	eligible_for_manufacture = max(0.0, flt(completed_good_qty - manufactured_qty, precision))
+	if ops:
+		eligible_for_manufacture = max(0.0, flt(completed_good_qty - manufactured_qty, precision))
+	elif cint(wo.skip_transfer):
+		effective_target = wo._get_effective_wo_target_qty(precision)
+		eligible_for_manufacture = max(
+			0.0, flt(effective_target - manufactured_qty - process_loss_qty, precision)
+		)
+	else:
+		eligible_for_manufacture = max(
+			0.0,
+			flt(
+				flt(wo.material_transferred_for_manufacturing, precision)
+				- manufactured_qty
+				- process_loss_qty,
+				precision,
+			),
+		)
 
 	# Downstream availability: manufactured_qty minus net claimed by downstream WOs on same Production Plan
 	claimed_qty = 0.0
@@ -332,6 +355,7 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 	}
 	if frappe.db.has_column("Work Order", "custom_total_process_loss_qty"):
 		updates["custom_total_process_loss_qty"] = flt(summary.get("process_loss_qty"), precision)
+	completed_jcs_to_submit: list[str] = []
 	wo_doc = frappe.get_doc("Work Order", work_order)
 	if wo_doc.docstatus == 1:
 		computed_status = wo_doc.get_status()
@@ -339,6 +363,11 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 			updates["custom_pending_qty"] = 0.0
 			if wo_doc.status != "Completed":
 				updates["status"] = "Completed"
+			completed_jcs_to_submit = frappe.get_all(
+				"Job Card",
+				filters={"work_order": work_order, "docstatus": 0},
+				pluck="name",
+			)
 
 	frappe.db.set_value(
 		"Work Order",
@@ -346,6 +375,39 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 		updates,
 		update_modified=False,
 	)
+
+	if completed_jcs_to_submit and not frappe.flags.get("_syncing_wo_jcs"):
+		from frappe.utils import now_datetime, time_diff_in_seconds
+
+		frappe.flags._syncing_wo_jcs = True
+		try:
+			for jc_name in completed_jcs_to_submit:
+				jc_doc = frappe.get_doc("Job Card", jc_name)
+				if jc_doc.docstatus != 0 or jc_doc.is_corrective_job_card:
+					continue
+				jc_prec = jc_doc.precision("total_completed_qty") or 2
+				jc_target = jc_doc._get_effective_target_qty(jc_prec)
+				if jc_target > 0 and jc_doc._get_accounted_qty(include_pending_flag=False) >= jc_target:
+					now_dt = now_datetime()
+					for tl in jc_doc.get("time_logs") or []:
+						if tl.from_time and not tl.to_time:
+							tl.to_time = now_dt
+							tl.time_in_mins = max(0.0, time_diff_in_seconds(tl.to_time, tl.from_time) / 60.0)
+					active_logs = [r for r in (jc_doc.get("custom_partial_completion_logs") or []) if r.status == "Active"]
+					if active_logs and jc_doc.get("time_logs"):
+						logs_good = sum(flt(r.batch_completed_qty, jc_prec) for r in active_logs)
+						tl_good = sum(flt(t.completed_qty, jc_prec) for t in jc_doc.get("time_logs") or [])
+						if flt(logs_good - tl_good, jc_prec) > 0:
+							jc_doc.time_logs[-1].completed_qty = flt(
+								flt(jc_doc.time_logs[-1].completed_qty, jc_prec) + (logs_good - tl_good),
+								jc_prec,
+							)
+					jc_doc.is_paused = 0
+					jc_doc.job_started = 0
+					jc_doc.flags.ignore_permissions = True
+					jc_doc.submit()
+		finally:
+			frappe.flags._syncing_wo_jcs = False
 
 
 @frappe.whitelist()
