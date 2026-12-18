@@ -249,7 +249,8 @@ def get_work_order_production_summary(work_order: str) -> dict:
 		completed_good_qty = flt(wo.produced_qty, precision)
 		process_loss_qty = flt(wo.get("process_loss_qty"), precision)
 
-	pending_qty = max(0.0, flt(planned_qty - completed_good_qty - process_loss_qty, precision))
+	effective_target = wo._get_effective_wo_target_qty(precision)
+	pending_qty = max(0.0, flt(effective_target - completed_good_qty - process_loss_qty, precision))
 
 	mfg_res = frappe.db.sql(
 		"""
@@ -346,7 +347,7 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 	)
 	last_completed_qty = flt(last_batch_row[0][0], precision) if last_batch_row else 0.0
 	total_completed_qty = flt(summary.get("completed_good_qty"), precision)
-	pending_qty = max(0.0, flt(flt(summary.get("planned_qty"), precision) - total_completed_qty, precision))
+	pending_qty = flt(summary.get("pending_qty"), precision)
 
 	updates = {
 		"custom_last_completed_qty": last_completed_qty,

@@ -240,7 +240,7 @@ doc_events = {
 
 # Request Events
 # ----------------
-# before_request = ["esoft_custom_bom.utils.before_request"]
+before_request = ["esoft_custom_bom.overrides.production_plan_summary.apply_patch"]
 # after_request = ["esoft_custom_bom.utils.after_request"]
 
 # Job Events
