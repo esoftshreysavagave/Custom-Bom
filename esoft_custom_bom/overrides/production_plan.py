@@ -38,6 +38,29 @@ class CustomProductionPlan(ProductionPlan):
 				# Never allow NCIL or plans with legacy WOs / amended legacy plans to flip on
 				self.custom_use_operation_warehouses = 0
 
+	def all_items_completed(self):
+		if super().all_items_completed():
+			return True
+
+		if not self.po_items:
+			return False
+
+		wo_rows = frappe.get_all(
+			"Work Order",
+			filters={
+				"production_plan": self.name,
+				"status": ("not in", ["Closed", "Stopped"]),
+				"docstatus": 1,
+			},
+			fields=["name", "status", "production_plan_item"],
+		)
+		if not wo_rows or not all(w.status == "Completed" for w in wo_rows):
+			return False
+
+		# Ensure every po_item has at least one Completed Work Order (and no unstarted planned items)
+		completed_pp_items = {w.production_plan_item for w in wo_rows if w.production_plan_item}
+		return all(d.name in completed_pp_items for d in self.po_items)
+
 	def create_work_order(self, item):
 		"""
 		Ensure Production Plan-generated Work Orders apply operation-wise warehouses

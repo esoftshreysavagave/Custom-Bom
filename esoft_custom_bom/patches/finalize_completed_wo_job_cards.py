@@ -27,3 +27,21 @@ def execute():
 				title=f"Failed to finalize Job Cards for Work Order {wo_name}",
 				message=frappe.get_traceback(),
 			)
+
+	pp_names = frappe.get_all(
+		"Production Plan",
+		filters={"docstatus": 1, "status": "In Process"},
+		pluck="name",
+	)
+	for pp_name in pp_names:
+		try:
+			pp_doc = frappe.get_doc("Production Plan", pp_name)
+			prev_status = pp_doc.status
+			pp_doc.set_status()
+			if pp_doc.status != prev_status:
+				pp_doc.db_set("status", pp_doc.status, update_modified=False)
+		except Exception:
+			frappe.log_error(
+				title=f"Failed to sync status for Production Plan {pp_name}",
+				message=frappe.get_traceback(),
+			)

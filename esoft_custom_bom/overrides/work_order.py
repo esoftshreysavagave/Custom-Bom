@@ -380,6 +380,15 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 		update_modified=False,
 	)
 
+	if wo_doc.docstatus == 1 and wo_doc.production_plan and not frappe.flags.get("_syncing_wo_jcs"):
+		pp_status = frappe.db.get_value("Production Plan", wo_doc.production_plan, "status")
+		if pp_status not in ("Closed", "Completed", "Cancelled"):
+			pp_doc = frappe.get_doc("Production Plan", wo_doc.production_plan)
+			if pp_doc.docstatus == 1:
+				pp_doc.set_status()
+				if pp_doc.status != pp_status:
+					pp_doc.db_set("status", pp_doc.status, update_modified=False)
+
 	if completed_jcs_to_submit and not frappe.flags.get("_syncing_wo_jcs"):
 		from frappe.utils import now_datetime, time_diff_in_seconds
 
