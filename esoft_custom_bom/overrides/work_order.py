@@ -364,6 +364,9 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 			updates["custom_pending_qty"] = 0.0
 			if wo_doc.status != "Completed":
 				updates["status"] = "Completed"
+			for op in wo_doc.get("operations") or []:
+				if op.status != "Completed":
+					frappe.db.set_value("Work Order Operation", op.name, "status", "Completed", update_modified=False)
 			completed_jcs_to_submit = frappe.get_all(
 				"Job Card",
 				filters={"work_order": work_order, "docstatus": 0},

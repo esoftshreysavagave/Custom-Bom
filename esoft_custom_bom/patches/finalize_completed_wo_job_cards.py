@@ -12,10 +12,11 @@ def execute():
 		"""
 		SELECT DISTINCT wo.name
 		FROM `tabWork Order` wo
-		INNER JOIN `tabJob Card` jc ON jc.work_order = wo.name
+		LEFT JOIN `tabJob Card` jc ON jc.work_order = wo.name
+		LEFT JOIN `tabWork Order Operation` wop ON wop.parent = wo.name
 		WHERE wo.docstatus = 1
 		  AND wo.status = 'Completed'
-		  AND jc.docstatus = 0
+		  AND (jc.docstatus = 0 OR wop.status != 'Completed')
 		"""
 	)
 	for wo_name in wo_names:
