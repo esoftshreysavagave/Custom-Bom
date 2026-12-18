@@ -774,6 +774,16 @@ class CustomJobCard(JobCard):
 			if effective_target < flt(self.for_quantity, precision):
 				self.for_quantity = flt(accounted, precision)
 				self.pending_qty = 0.0
+			active_logs = [r for r in (self.get("custom_partial_completion_logs") or []) if r.status == "Active"]
+			if active_logs and self.get("time_logs"):
+				logs_good = sum(flt(r.batch_completed_qty, precision) for r in active_logs)
+				tl_good = sum(flt(t.completed_qty, precision) for t in self.get("time_logs") or [])
+				if flt(logs_good - tl_good, precision) > 0:
+					self.time_logs[-1].completed_qty = flt(
+						flt(self.time_logs[-1].completed_qty, precision) + (logs_good - tl_good),
+						precision,
+					)
+					self.total_completed_qty = flt(logs_good, precision)
 		self.adjust_for_quantity_for_partial_batch()
 		self.validate_operation_qty_within_work_order()
 		self.validate_sequential_operation_release()

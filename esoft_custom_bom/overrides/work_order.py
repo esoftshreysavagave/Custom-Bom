@@ -406,15 +406,6 @@ def sync_work_order_production_fields(work_order: str | None) -> None:
 						if tl.from_time and not tl.to_time:
 							tl.to_time = now_dt
 							tl.time_in_mins = max(0.0, time_diff_in_seconds(tl.to_time, tl.from_time) / 60.0)
-					active_logs = [r for r in (jc_doc.get("custom_partial_completion_logs") or []) if r.status == "Active"]
-					if active_logs and jc_doc.get("time_logs"):
-						logs_good = sum(flt(r.batch_completed_qty, jc_prec) for r in active_logs)
-						tl_good = sum(flt(t.completed_qty, jc_prec) for t in jc_doc.get("time_logs") or [])
-						if flt(logs_good - tl_good, jc_prec) > 0:
-							jc_doc.time_logs[-1].completed_qty = flt(
-								flt(jc_doc.time_logs[-1].completed_qty, jc_prec) + (logs_good - tl_good),
-								jc_prec,
-							)
 					jc_doc.is_paused = 0
 					jc_doc.job_started = 0
 					jc_doc.flags.ignore_permissions = True
